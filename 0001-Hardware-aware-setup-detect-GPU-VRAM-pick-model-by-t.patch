@@ -1,0 +1,609 @@
+From e1b8a4e5db3b07e65cad22f8cee658610f2e4db6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 05:36:23 +0000
+Subject: [PATCH 1/3] Hardware-aware setup: detect GPU VRAM, pick model by
+ tier, use a venv
+
+- Add blazar/hardware.py: detect NVIDIA (nvidia-smi), AMD (rocm-smi) and Apple Silicon
+  (unified memory); choose a Qwen3 model from GPU memory, or from system RAM when no GPU
+- setup.py: --dry-run, --model, --no-venv; install packages into .venv (fixes pip failures on
+  PEP 668 systems); honor OLLAMA_HOST; generated start_ui.sh uses the venv python
+- Fix RAM detection on macOS (os.sysconf has no SC_PHYS_PAGES there, so RAM read as 0 and the
+  30B model was always chosen)
+- start_ui.bat prefers the venv python when present
+- requirements: gradio>=4.44 (needed for Chatbot type=messages)
+- Add unit tests for detection and tier selection
+- README: document the tiers, --dry-run and the venv
+---
+ .gitignore             |   2 +
+ README.md              |  40 +++++++----
+ blazar/__init__.py     |   1 +
+ blazar/config.py       |  10 +++
+ blazar/hardware.py     | 155 +++++++++++++++++++++++++++++++++++++++++
+ requirements.txt       |   2 +-
+ setup.py               | 117 +++++++++++++++++++++----------
+ start_ui.bat           |   1 +
+ tests/__init__.py      |   0
+ tests/test_hardware.py | 106 ++++++++++++++++++++++++++++
+ 10 files changed, 382 insertions(+), 52 deletions(-)
+ create mode 100644 blazar/__init__.py
+ create mode 100644 blazar/config.py
+ create mode 100644 blazar/hardware.py
+ create mode 100644 tests/__init__.py
+ create mode 100644 tests/test_hardware.py
+
+diff --git a/.gitignore b/.gitignore
+index c23088e..ac7fecd 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -2,3 +2,5 @@
+ workspace/
+ start_ui.sh
+ __pycache__/
++.venv/
++*.pyc
+diff --git a/README.md b/README.md
+index edf52e4..59e0093 100644
+--- a/README.md
++++ b/README.md
+@@ -37,32 +37,40 @@ python3 setup.py
+ 
+ ## Choosing a model
+ 
+-The default model is `qwen3:30b-a3b`. Setup currently picks the model from your **system RAM**: if you have less than about 24 GB, it falls back to `qwen3:8b`. It does not check GPU memory yet, so if you have a GPU, set the model yourself before running setup with the `BLAZAR_MODEL` environment variable.
++Setup detects your hardware and picks a Qwen3 model that should fit:
+ 
+-As a rough guide, pick a model that fits in your GPU's VRAM with some room left over for context:
+-
+-| GPU VRAM | Suggested model |
++| Detected | Model |
+ | --- | --- |
+-| 8 GB | `qwen3:8b` |
+-| 12-16 GB | `qwen3:14b` |
+-| 24 GB or more | `qwen3:30b-a3b` |
+-| No GPU | `qwen3:8b` (expect it to be slow) |
++| NVIDIA GPU (via `nvidia-smi`) or AMD GPU (via `rocm-smi`), 22 GB or more | `qwen3:30b-a3b` |
++| 12 GB or more | `qwen3:14b` |
++| 7 GB or more | `qwen3:8b` |
++| Less than 7 GB | `qwen3:4b` |
++| Apple Silicon | same tiers, using about 65% of unified memory |
++| No supported GPU | by system RAM: 32 GB or more `qwen3:30b-a3b`, 12 GB or more `qwen3:8b`, otherwise `qwen3:4b` |
+ 
+-These are approximate. A model that does not fit in VRAM spills into system RAM and slows down a lot.
++With several GPUs, their memory is added together. The tiers leave room for the context window, and a model that does not fit in VRAM spills into system RAM and slows down a lot.
+ 
+-Windows (Command Prompt):
++See what setup would choose without installing anything:
+ 
+ ```
+-set BLAZAR_MODEL=qwen3:14b
+-setup_windows.bat
++python setup.py --dry-run
++```
++
++Override the choice with `--model` or the `BLAZAR_MODEL` environment variable. This is useful if you have a GPU that was not detected (for example Intel, or AMD on Windows):
++
++```
++python setup.py --model qwen3:14b
+ ```
+ 
+-Mac / Linux:
++Windows (Command Prompt):
+ 
+ ```
+-BLAZAR_MODEL=qwen3:14b python3 setup.py
++set BLAZAR_MODEL=qwen3:14b
++setup_windows.bat
+ ```
+ 
++Setup installs the Python packages into a local `.venv` folder so it does not touch your system Python. Use `--no-venv` to install into the current Python instead.
++
+ ## Checking that the GPU is being used
+ 
+ After sending a chat message, run:
+@@ -88,4 +96,8 @@ The `PROCESSOR` column shows how the loaded model is split. `100% GPU` is what y
+ - Responses are very slow: run `ollama ps` and check the `PROCESSOR` column (see above), or switch to a smaller model.
+ - Port busy: set `BLAZAR_PORT` to another port.
+ 
++## Development
++
++Run the tests with `python -m unittest discover -s tests`.
++
+ Educational use only for the trading agent. Never risk real funds.
+diff --git a/blazar/__init__.py b/blazar/__init__.py
+new file mode 100644
+index 0000000..e0546f5
+--- /dev/null
++++ b/blazar/__init__.py
+@@ -0,0 +1 @@
++"""Blazar AI core library."""
+diff --git a/blazar/config.py b/blazar/config.py
+new file mode 100644
+index 0000000..88edeef
+--- /dev/null
++++ b/blazar/config.py
+@@ -0,0 +1,10 @@
++"""Shared settings. Standard library only: setup.py imports this before dependencies are installed."""
++import os
++
++
++def ollama_url():
++    """Base URL of the Ollama server, honoring OLLAMA_HOST."""
++    url = os.environ.get("OLLAMA_HOST", "http://localhost:11434").strip().rstrip("/")
++    if not url.startswith("http"):
++        url = "http://" + url
++    return url
+diff --git a/blazar/hardware.py b/blazar/hardware.py
+new file mode 100644
+index 0000000..a36b73a
+--- /dev/null
++++ b/blazar/hardware.py
+@@ -0,0 +1,155 @@
++"""Hardware detection and model selection.
++
++Standard library only: setup.py imports this before dependencies are installed.
++Run `python -m blazar.hardware` to see what was detected and which model would be chosen.
++"""
++import json
++import os
++import platform
++import shutil
++import subprocess
++from dataclasses import dataclass, field
++from typing import List, Optional, Tuple
++
++GB = 2 ** 30
++
++# (minimum usable GPU memory in GiB, model). First match wins.
++# Weights only account for part of the footprint; the KV cache for the context window needs room too.
++GPU_TIERS = [(22, "qwen3:30b-a3b"), (12, "qwen3:14b"), (7, "qwen3:8b"), (0, "qwen3:4b")]
++# CPU-only machines are limited by system RAM. 30b-a3b is a mixture-of-experts model that is
++# comparatively quick on CPU, but its weights alone are roughly 19 GB.
++CPU_TIERS = [(32, "qwen3:30b-a3b"), (12, "qwen3:8b"), (0, "qwen3:4b")]
++# Apple Silicon shares memory between CPU and GPU; only part of it is usable for the model.
++APPLE_GPU_FRACTION = 0.65
++
++
++@dataclass
++class Hardware:
++    kind: str = "cpu"  # "nvidia" | "amd" | "apple" | "cpu"
++    gpu_names: List[str] = field(default_factory=list)
++    gpu_gb: float = 0.0  # usable GPU memory in GiB (0 when there is no usable GPU)
++    ram_gb: float = 0.0
++
++    @property
++    def has_gpu(self):
++        return self.kind != "cpu" and self.gpu_gb > 0
++
++
++def ram_gb():
++    """Total system RAM in GiB, or 0 if it cannot be determined."""
++    try:
++        if os.name == "nt":
++            import ctypes
++
++            class MS(ctypes.Structure):
++                _fields_ = [("l", ctypes.c_ulong), ("m", ctypes.c_ulong), ("t", ctypes.c_ulonglong),
++                            ("a", ctypes.c_ulonglong), ("tp", ctypes.c_ulonglong), ("ap", ctypes.c_ulonglong),
++                            ("tv", ctypes.c_ulonglong), ("av", ctypes.c_ulonglong), ("ae", ctypes.c_ulonglong)]
++            s = MS()
++            s.l = ctypes.sizeof(MS)
++            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(s))
++            return s.t / GB
++        if platform.system() == "Darwin":  # os.sysconf has no SC_PHYS_PAGES on macOS
++            out = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=5)
++            return int(out.stdout.strip()) / GB
++        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / GB
++    except Exception:
++        return 0.0
++
++
++def _run(cmd, timeout=10):
++    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
++
++
++def detect_nvidia() -> Optional[Tuple[List[str], float]]:
++    exe = shutil.which("nvidia-smi")
++    if not exe and os.name == "nt":
++        for c in (r"C:\Windows\System32\nvidia-smi.exe",
++                  r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe"):
++            if os.path.isfile(c):
++                exe = c
++                break
++    if not exe:
++        return None
++    try:
++        out = _run([exe, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"])
++        if out.returncode != 0:
++            return None
++        names, total_mib = [], 0.0
++        for line in out.stdout.strip().splitlines():
++            name, _, mem = line.rpartition(",")
++            names.append(name.strip())
++            total_mib += float(mem.strip())
++        if not names:
++            return None
++        return names, total_mib / 1024  # nvidia-smi reports MiB
++    except Exception:
++        return None
++
++
++def detect_amd() -> Optional[Tuple[List[str], float]]:
++    exe = shutil.which("rocm-smi")
++    if not exe:
++        return None
++    try:
++        out = _run([exe, "--showmeminfo", "vram", "--json"])
++        if out.returncode != 0:
++            return None
++        data = json.loads(out.stdout)
++        names, total_b = [], 0.0
++        for card, info in data.items():
++            if not isinstance(info, dict):
++                continue
++            for key, val in info.items():
++                k = key.lower()
++                if k.endswith("total memory (b)") and "used" not in k:
++                    names.append("AMD GPU (" + card + ")")
++                    total_b += float(val)
++        if not names:
++            return None
++        return names, total_b / GB
++    except Exception:
++        return None
++
++
++def detect() -> Hardware:
++    hw = Hardware(ram_gb=ram_gb())
++    nv = detect_nvidia()
++    if nv:
++        hw.kind, hw.gpu_names, hw.gpu_gb = "nvidia", nv[0], nv[1]
++        return hw
++    amd = detect_amd()
++    if amd:
++        hw.kind, hw.gpu_names, hw.gpu_gb = "amd", amd[0], amd[1]
++        return hw
++    if platform.system() == "Darwin" and platform.machine() == "arm64" and hw.ram_gb:
++        hw.kind, hw.gpu_names = "apple", ["Apple Silicon"]
++        hw.gpu_gb = hw.ram_gb * APPLE_GPU_FRACTION
++    return hw
++
++
++def choose_model(hw: Hardware) -> Tuple[str, str]:
++    """Return (model, human-readable reason)."""
++    if hw.has_gpu:
++        for min_gb, model in GPU_TIERS:
++            if hw.gpu_gb >= min_gb:
++                return model, f"{hw.gpu_gb:.0f} GB of GPU memory"
++    if hw.ram_gb:
++        for min_gb, model in CPU_TIERS:
++            if hw.ram_gb >= min_gb:
++                return model, f"{hw.ram_gb:.0f} GB of system RAM (no supported GPU detected)"
++    return CPU_TIERS[-1][1], "hardware could not be detected, using the smallest model"
++
++
++def describe(hw: Hardware) -> str:
++    if hw.has_gpu:
++        names = ", ".join(hw.gpu_names)
++        return f"{names} ({hw.kind}), {hw.gpu_gb:.1f} GB usable GPU memory, {hw.ram_gb:.0f} GB system RAM"
++    return f"No supported GPU detected, {hw.ram_gb:.0f} GB system RAM"
++
++
++if __name__ == "__main__":
++    h = detect()
++    m, why = choose_model(h)
++    print(describe(h))
++    print(f"Model: {m} (based on {why})")
+diff --git a/requirements.txt b/requirements.txt
+index 403dcdc..991151a 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -1,2 +1,2 @@
+-gradio>=4.0
++gradio>=4.44
+ requests>=2.28
+diff --git a/setup.py b/setup.py
+index 1db3575..265672f 100644
+--- a/setup.py
++++ b/setup.py
+@@ -1,38 +1,33 @@
+-"""Blazar AI setup: deps, Ollama, model, workspace, desktop shortcut."""
++"""Blazar AI setup: hardware check, virtual environment, Ollama, model, workspace, launcher.
++
++Usage:
++    python setup.py                  # full setup
++    python setup.py --dry-run        # only show detected hardware and the model that would be chosen
++    python setup.py --model qwen3:8b # force a model (same as the BLAZAR_MODEL environment variable)
++    python setup.py --no-venv        # install packages into the current Python instead of .venv
++"""
++import argparse
+ import os
+ import platform
++import shlex
+ import shutil
+ import subprocess
+ import sys
+ import time
+-from pathlib import Path
+-
+ import urllib.request
++from pathlib import Path
+ 
+ ROOT = Path(__file__).resolve().parent
+-OLLAMA = "http://localhost:11434"
+-BIG, SMALL = "qwen3:30b-a3b", "qwen3:8b"
++sys.path.insert(0, str(ROOT))
+ 
++from blazar import hardware  # noqa: E402  (standard library only)
++from blazar.config import ollama_url  # noqa: E402
+ 
+-def step(t):
+-    print("\n=== " + t + " ===")
+-
++VENV = ROOT / ".venv"
+ 
+-def ram_gb():
+-    try:
+-        if os.name == "nt":
+-            import ctypes
+ 
+-            class MS(ctypes.Structure):
+-                _fields_ = [("l", ctypes.c_ulong), ("m", ctypes.c_ulong), ("t", ctypes.c_ulonglong),
+-                            ("a", ctypes.c_ulonglong), ("tp", ctypes.c_ulonglong), ("ap", ctypes.c_ulonglong),
+-                            ("tv", ctypes.c_ulonglong), ("av", ctypes.c_ulonglong), ("ae", ctypes.c_ulonglong)]
+-            s = MS(); s.l = ctypes.sizeof(MS)
+-            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(s))
+-            return s.t / 2**30
+-        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30
+-    except Exception:
+-        return 0
++def step(t):
++    print("\n=== " + t + " ===")
+ 
+ 
+ def find_ollama():
+@@ -40,7 +35,8 @@ def find_ollama():
+     if exe:
+         return exe
+     for c in [Path(os.environ.get("LOCALAPPDATA", "")) / "Programs/Ollama/ollama.exe",
+-              Path("/usr/local/bin/ollama"), Path("/usr/bin/ollama")]:
++              Path("/usr/local/bin/ollama"), Path("/usr/bin/ollama"),
++              Path("/Applications/Ollama.app/Contents/Resources/ollama")]:
+         if c.is_file():
+             return str(c)
+     return None
+@@ -48,7 +44,7 @@ def find_ollama():
+ 
+ def ollama_up():
+     try:
+-        urllib.request.urlopen(OLLAMA + "/api/tags", timeout=3)
++        urllib.request.urlopen(ollama_url() + "/api/tags", timeout=3)
+         return True
+     except Exception:
+         return False
+@@ -69,13 +65,64 @@ def desktop_dir():
+     return d if d.exists() else None
+ 
+ 
++def venv_python():
++    return VENV / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
++
++
++def ensure_python(use_venv):
++    """Return (python executable to run the app with, whether it is a venv)."""
++    if not use_venv:
++        return sys.executable, False
++    vp = venv_python()
++    if not vp.exists():
++        print(f"Creating virtual environment in {VENV} ...")
++        r = subprocess.call([sys.executable, "-m", "venv", str(VENV)])
++        if r != 0 or not vp.exists():
++            print("WARNING: could not create a virtual environment "
++                  "(on Debian/Ubuntu try: sudo apt install python3-venv). "
++                  "Installing into the current Python instead.")
++            return sys.executable, False
++    return str(vp), True
++
++
++def install_packages(py, is_venv):
++    req = str(ROOT / "requirements.txt")
++    r = subprocess.call([py, "-m", "pip", "install", "--upgrade", "-r", req])
++    if r != 0 and not is_venv:
++        r = subprocess.call([py, "-m", "pip", "install", "--user", "-r", req])
++    if r != 0:
++        print(f"WARNING: pip install failed. Try: {py} -m pip install -r requirements.txt")
++
++
++def pick_model(forced):
++    hw = hardware.detect()
++    print("Detected:", hardware.describe(hw))
++    if forced:
++        print(f"Using requested model {forced}.")
++        return forced
++    model, why = hardware.choose_model(hw)
++    print(f"Chosen model: {model} (based on {why}).")
++    if not hw.has_gpu:
++        print("Note: if you do have a GPU that was not detected (for example Intel, or AMD without rocm-smi),\n"
++              "      choose a model yourself: python setup.py --model qwen3:8b")
++    return model
++
++
+ def main():
++    ap = argparse.ArgumentParser(description="Blazar AI setup")
++    ap.add_argument("--model", default=os.environ.get("BLAZAR_MODEL"), help="force an Ollama model name")
++    ap.add_argument("--dry-run", action="store_true", help="only show detected hardware and chosen model")
++    ap.add_argument("--no-venv", action="store_true", help="install into the current Python, not .venv")
++    args = ap.parse_args()
++
++    step("Checking hardware")
++    model = pick_model(args.model)
++    if args.dry_run:
++        return
++
+     step("Installing Python packages")
+-    r = subprocess.call([sys.executable, "-m", "pip", "install", "--upgrade", "-r", str(ROOT / "requirements.txt")])
+-    if r != 0:
+-        r = subprocess.call([sys.executable, "-m", "pip", "install", "--user", "-r", str(ROOT / "requirements.txt")])
+-    if r != 0:
+-        print("WARNING: pip install failed. Try: python -m pip install -r requirements.txt")
++    py, is_venv = ensure_python(not args.no_venv)
++    install_packages(py, is_venv)
+ 
+     step("Checking Ollama")
+     exe = find_ollama()
+@@ -91,13 +138,6 @@ def main():
+             time.sleep(1)
+     print("Ollama running." if ollama_up() else "WARNING: Ollama is not responding yet.")
+ 
+-    model = os.environ.get("BLAZAR_MODEL")
+-    if not model:
+-        gb = ram_gb()
+-        model = BIG
+-        if gb and gb < 24:
+-            print(f"Detected {gb:.0f} GB RAM - {BIG} needs ~24 GB. Using smaller {SMALL}.")
+-            model = SMALL
+     (ROOT / ".blazar_model").write_text(model, encoding="utf-8")
+     if exe:
+         step(f"Downloading model {model} (can take a while)")
+@@ -121,7 +161,10 @@ def main():
+             print(f"Desktop launcher: {bat}")
+     else:
+         sh = ROOT / "start_ui.sh"
+-        sh.write_text(f'#!/bin/sh\ncd "{ROOT}"\n(ollama serve >/dev/null 2>&1 &)\n"{sys.executable}" ui/app.py\n')
++        sh.write_text("#!/bin/sh\n"
++                      f"cd {shlex.quote(str(ROOT))}\n"
++                      "(ollama serve >/dev/null 2>&1 &)\n"
++                      f"exec {shlex.quote(py)} ui/app.py\n")
+         sh.chmod(0o755)
+         print(f"Launcher: {sh}")
+     print(f"\nSetup complete on {platform.system()}. Model: {model}")
+diff --git a/start_ui.bat b/start_ui.bat
+index d884d4c..c5d9e80 100644
+--- a/start_ui.bat
++++ b/start_ui.bat
+@@ -11,6 +11,7 @@ if not defined PY (
+     py -3 -c "import sys" >nul 2>&1 && for /f "delims=" %%P in ('py -3 -c "import sys;print(sys.executable)"') do set "PY=%%P"
+ )
+ if not defined PY set "PY=python"
++if exist "%~dp0.venv\Scripts\python.exe" set "PY=%~dp0.venv\Scripts\python.exe"
+ 
+ set "OLLAMA=ollama"
+ if exist "%LOCALAPPDATA%\Programs\Ollama\ollama.exe" set "OLLAMA=%LOCALAPPDATA%\Programs\Ollama\ollama.exe"
+diff --git a/tests/__init__.py b/tests/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/test_hardware.py b/tests/test_hardware.py
+new file mode 100644
+index 0000000..00e2aa3
+--- /dev/null
++++ b/tests/test_hardware.py
+@@ -0,0 +1,106 @@
++import json
++import sys
++import unittest
++from pathlib import Path
++from types import SimpleNamespace
++from unittest import mock
++
++sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
++from blazar import hardware as hw  # noqa: E402
++
++
++def fake_run(stdout, returncode=0):
++    return lambda cmd, timeout=10: SimpleNamespace(stdout=stdout, stderr="", returncode=returncode)
++
++
++class ChooseModel(unittest.TestCase):
++    def gpu(self, gb):
++        return hw.Hardware(kind="nvidia", gpu_names=["x"], gpu_gb=gb, ram_gb=64)
++
++    def test_gpu_tiers(self):
++        cases = [(24, "qwen3:30b-a3b"), (23.9, "qwen3:30b-a3b"), (16, "qwen3:14b"), (12, "qwen3:14b"),
++                 (11, "qwen3:8b"), (8, "qwen3:8b"), (6, "qwen3:4b"), (4, "qwen3:4b")]
++        for gb, model in cases:
++            with self.subTest(gb=gb):
++                self.assertEqual(hw.choose_model(self.gpu(gb))[0], model)
++
++    def test_big_ram_does_not_override_small_gpu(self):
++        # 64 GB of RAM must not make a 6 GB card pick the 30B model
++        self.assertEqual(hw.choose_model(self.gpu(6))[0], "qwen3:4b")
++
++    def test_cpu_tiers(self):
++        for ram, model in [(64, "qwen3:30b-a3b"), (32, "qwen3:30b-a3b"), (16, "qwen3:8b"), (8, "qwen3:4b")]:
++            with self.subTest(ram=ram):
++                self.assertEqual(hw.choose_model(hw.Hardware(ram_gb=ram))[0], model)
++
++    def test_unknown_hardware_uses_smallest(self):
++        self.assertEqual(hw.choose_model(hw.Hardware())[0], "qwen3:4b")
++
++
++class Detect(unittest.TestCase):
++    def test_nvidia_single(self):
++        with mock.patch("shutil.which", return_value="/usr/bin/nvidia-smi"), \
++                mock.patch.object(hw, "_run", fake_run("NVIDIA GeForce RTX 4090, 24564\n")):
++            names, gb = hw.detect_nvidia()
++        self.assertEqual(names, ["NVIDIA GeForce RTX 4090"])
++        self.assertAlmostEqual(gb, 24564 / 1024, places=3)
++
++    def test_nvidia_multi_gpu_sums_memory(self):
++        out = "NVIDIA GeForce RTX 3060, 12288\nNVIDIA GeForce RTX 3060, 12288\n"
++        with mock.patch("shutil.which", return_value="nvidia-smi"), mock.patch.object(hw, "_run", fake_run(out)):
++            names, gb = hw.detect_nvidia()
++        self.assertEqual(len(names), 2)
++        self.assertEqual(gb, 24)
++
++    def test_nvidia_name_containing_comma(self):
++        with mock.patch("shutil.which", return_value="nvidia-smi"), \
++                mock.patch.object(hw, "_run", fake_run("Some, Odd GPU, 8192\n")):
++            names, gb = hw.detect_nvidia()
++        self.assertEqual(names, ["Some, Odd GPU"])
++        self.assertEqual(gb, 8)
++
++    def test_nvidia_missing_or_failing(self):
++        with mock.patch("shutil.which", return_value=None), mock.patch("os.name", "posix"):
++            self.assertIsNone(hw.detect_nvidia())
++        with mock.patch("shutil.which", return_value="nvidia-smi"), \
++                mock.patch.object(hw, "_run", fake_run("", returncode=9)):
++            self.assertIsNone(hw.detect_nvidia())
++        with mock.patch("shutil.which", return_value="nvidia-smi"), \
++                mock.patch.object(hw, "_run", fake_run("garbage output")):
++            self.assertIsNone(hw.detect_nvidia())
++
++    def test_amd(self):
++        data = {"card0": {"VRAM Total Memory (B)": "17163091968", "VRAM Total Used Memory (B)": "1000"}}
++        with mock.patch("shutil.which", return_value="rocm-smi"), \
++                mock.patch.object(hw, "_run", fake_run(json.dumps(data))):
++            names, gb = hw.detect_amd()
++        self.assertEqual(len(names), 1)
++        self.assertAlmostEqual(gb, 17163091968 / 2 ** 30)  # used-memory key must not be counted
++
++    def test_amd_bad_json(self):
++        with mock.patch("shutil.which", return_value="rocm-smi"), mock.patch.object(hw, "_run", fake_run("nope")):
++            self.assertIsNone(hw.detect_amd())
++
++    def test_apple_silicon_uses_fraction_of_unified_memory(self):
++        with mock.patch.object(hw, "detect_nvidia", return_value=None), \
++                mock.patch.object(hw, "detect_amd", return_value=None), \
++                mock.patch.object(hw, "ram_gb", return_value=32.0), \
++                mock.patch("platform.system", return_value="Darwin"), \
++                mock.patch("platform.machine", return_value="arm64"):
++            h = hw.detect()
++        self.assertEqual(h.kind, "apple")
++        self.assertAlmostEqual(h.gpu_gb, 32 * hw.APPLE_GPU_FRACTION)
++        self.assertEqual(hw.choose_model(h)[0], "qwen3:14b")  # ~20.8 GB usable
++
++    def test_no_gpu_falls_back_to_cpu(self):
++        with mock.patch.object(hw, "detect_nvidia", return_value=None), \
++                mock.patch.object(hw, "detect_amd", return_value=None), \
++                mock.patch.object(hw, "ram_gb", return_value=16.0), \
++                mock.patch("platform.system", return_value="Linux"):
++            h = hw.detect()
++        self.assertFalse(h.has_gpu)
++        self.assertEqual(hw.choose_model(h)[0], "qwen3:8b")
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.43.0
+

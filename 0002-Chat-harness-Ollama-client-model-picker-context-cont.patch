@@ -1,0 +1,821 @@
+From 1778bbfb7f3b3ef7ade51039c27808df55f8b802 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 05:40:31 +0000
+Subject: [PATCH 2/3] Chat harness: Ollama client, model picker, context
+ control, GPU status, thinking toggle
+
+- Add blazar/ollama.py: client for model list, /api/ps GPU status, streaming and
+  non-streaming chat; the HTTP response is always closed (fixes leaked connection)
+- Send num_ctx and keep_alive with every request (configurable via BLAZAR_NUM_CTX and
+  BLAZAR_KEEP_ALIVE); previously the context size was left to Ollama's default
+- UI: model dropdown, context slider, thinking toggle, GPU status line, Stop button
+- Trim the oldest messages to fit the context window and tell the user when that happens
+- Handle Qwen3 thinking delivered either inline (<think>) or in the separate 'thinking' field
+- Fix multi-turn chat on current Gradio: history content arrives as a list of
+  [{'type': 'text', 'text': ...}] blocks and was being stringified into the prompt
+- requirements: gradio>=5,<7 (5.50 and 6.34 tested; 4.44 no longer imports with current
+  huggingface_hub)
+- Tests: fake Ollama server, client/context/text tests, and an end-to-end smoke test that
+  launches the real app
+---
+ README.md               |  18 +++--
+ blazar/context.py       |  39 +++++++++++
+ blazar/ollama.py        | 152 ++++++++++++++++++++++++++++++++++++++++
+ blazar/textutil.py      |  43 ++++++++++++
+ requirements.txt        |   2 +-
+ tests/fake_ollama.py    |  68 ++++++++++++++++++
+ tests/test_app_smoke.py |  86 +++++++++++++++++++++++
+ tests/test_client.py    | 136 +++++++++++++++++++++++++++++++++++
+ ui/app.py               | 118 ++++++++++++++++---------------
+ 9 files changed, 601 insertions(+), 61 deletions(-)
+ create mode 100644 blazar/context.py
+ create mode 100644 blazar/ollama.py
+ create mode 100644 blazar/textutil.py
+ create mode 100644 tests/fake_ollama.py
+ create mode 100644 tests/test_app_smoke.py
+ create mode 100644 tests/test_client.py
+
+diff --git a/README.md b/README.md
+index 59e0093..3753198 100644
+--- a/README.md
++++ b/README.md
+@@ -73,13 +73,19 @@ Setup installs the Python packages into a local `.venv` folder so it does not to
+ 
+ ## Checking that the GPU is being used
+ 
+-After sending a chat message, run:
++The Chat tab shows where the model is running, and updates after every reply (or click **Check GPU use**). `100% GPU` is what you want. Anything with a CPU share means part of the model did not fit in VRAM, so try a smaller model or a smaller context size.
+ 
+-```
+-ollama ps
+-```
++You can also check from a terminal with `ollama ps` (see the `PROCESSOR` column).
++
++## Chat controls
++
++Open **Model and performance** on the Chat tab to:
++
++- switch between the models you have installed in Ollama (type a name to use one you have not pulled yet; you will see a hint to pull it)
++- set the **context size**. Larger remembers more of the conversation but uses more GPU memory. When a chat outgrows it, the oldest messages are left out and the reply notes this
++- turn **Thinking** off for faster answers on simple questions
+ 
+-The `PROCESSOR` column shows how the loaded model is split. `100% GPU` is what you want. Anything with a CPU share means part of the model did not fit in VRAM, so try a smaller model.
++The **Stop** button cancels a reply in progress.
+ 
+ ## Configuration
+ 
+@@ -88,6 +94,8 @@ The `PROCESSOR` column shows how the loaded model is split. `100% GPU` is what y
+ | `BLAZAR_MODEL` | from setup | Ollama model name to use |
+ | `BLAZAR_PORT` | `7860` | Port for the web UI |
+ | `BLAZAR_HOST` | `127.0.0.1` | Address the web UI listens on |
++| `BLAZAR_NUM_CTX` | `8192` | Default context size in tokens |
++| `BLAZAR_KEEP_ALIVE` | `30m` | How long Ollama keeps the model loaded when idle |
+ | `OLLAMA_HOST` | `http://localhost:11434` | Where the UI finds Ollama |
+ 
+ ## Troubleshooting
+diff --git a/blazar/context.py b/blazar/context.py
+new file mode 100644
+index 0000000..120610f
+--- /dev/null
++++ b/blazar/context.py
+@@ -0,0 +1,39 @@
++"""Keep conversations inside the model's context window. Standard library only."""
++from typing import List, Tuple
++
++
++def estimate_tokens(text: str) -> int:
++    # About 3 characters per token is a deliberately pessimistic estimate for English and code.
++    return len(text) // 3 + 1
++
++
++def message_tokens(m: dict) -> int:
++    n = estimate_tokens(str(m.get("content", ""))) + 4
++    if m.get("tool_calls"):
++        n += estimate_tokens(str(m["tool_calls"]))
++    return n
++
++
++def trim_messages(messages: List[dict], num_ctx: int, reserve: int = 2048) -> Tuple[List[dict], int]:
++    """Drop the oldest non-system messages until the prompt fits in num_ctx minus a reply reserve.
++
++    System messages and the newest message are always kept. The kept history starts at a user
++    message so it never begins with an orphaned assistant or tool message.
++    Returns (messages, number_of_dropped_messages).
++    """
++    system = [m for m in messages if m.get("role") == "system"]
++    rest = [m for m in messages if m.get("role") != "system"]
++    if not rest:
++        return messages, 0
++    budget = max(num_ctx - reserve, 0) - sum(message_tokens(m) for m in system)
++    kept, used = [], 0
++    for m in reversed(rest):
++        cost = message_tokens(m)
++        if kept and used + cost > budget:
++            break
++        kept.append(m)
++        used += cost
++    kept.reverse()
++    while len(kept) > 1 and kept[0].get("role") != "user":
++        kept.pop(0)
++    return system + kept, len(rest) - len(kept)
+diff --git a/blazar/ollama.py b/blazar/ollama.py
+new file mode 100644
+index 0000000..af6161b
+--- /dev/null
++++ b/blazar/ollama.py
+@@ -0,0 +1,152 @@
++"""Small Ollama HTTP client: model list, GPU status, streaming and non-streaming chat."""
++import json
++from typing import Dict, Generator, List, Optional, Tuple
++
++import requests
++
++from .config import ollama_url
++
++GB = 2 ** 30
++
++
++class OllamaError(Exception):
++    """Raised for any problem talking to Ollama; the message is safe to show to the user."""
++
++
++def with_no_think(messages: List[dict]) -> List[dict]:
++    """Copy of messages with Qwen3's '/no_think' soft switch added to the last user message.
++
++    Older Ollama builds ignore the `think` request field, so this makes the toggle work there too.
++    """
++    out = [dict(m) for m in messages]
++    for m in reversed(out):
++        if m.get("role") == "user":
++            m["content"] = str(m.get("content", "")) + "\n/no_think"
++            break
++    return out
++
++
++def gpu_summary(running: List[dict]) -> str:
++    """One-line-per-model description of where loaded models are running."""
++    if not running:
++        return "No model loaded yet. It loads when you send the first message."
++    lines, slow = [], False
++    for m in running:
++        size, vram = m.get("size") or 0, m.get("size_vram") or 0
++        if size and vram >= size * 0.99:
++            where = "100% GPU"
++        elif vram <= 0:
++            where, slow = "CPU only", True
++        else:
++            pct = round(100 * vram / size)
++            where, slow = f"{pct}% GPU / {100 - pct}% CPU", True
++        lines.append(f"`{m.get('name', '?')}`: {where} ({size / GB:.1f} GB)")
++    text = "  \n".join(lines)
++    if slow:
++        text += ("  \nPart of the model is running on the CPU, which is much slower. "
++                 "Try a smaller model or a smaller context size.")
++    return text
++
++
++class Client:
++    def __init__(self, base_url: Optional[str] = None, timeout=(5, 600)):
++        self.base_url = (base_url or ollama_url()).rstrip("/")
++        self.timeout = timeout
++
++    # ---- plumbing ----
++    def _unreachable(self):
++        return OllamaError(f"could not reach Ollama at {self.base_url}.")
++
++    def _error_text(self, r) -> str:
++        try:
++            err = r.json().get("error", r.text)
++        except Exception:
++            err = r.text
++        return f"{err} (HTTP {r.status_code})"
++
++    def _get(self, path):
++        try:
++            r = requests.get(self.base_url + path, timeout=(3, 10))
++        except requests.exceptions.RequestException:
++            raise self._unreachable()
++        if r.status_code != 200:
++            raise OllamaError(self._error_text(r))
++        return r.json()
++
++    @staticmethod
++    def _payload(messages, model, stream, tools, options, think, keep_alive):
++        if think is False:
++            messages = with_no_think(messages)
++        p = {"model": model, "messages": messages, "stream": stream}
++        if tools:
++            p["tools"] = tools
++        if options:
++            p["options"] = options
++        if think is not None:
++            p["think"] = think
++        if keep_alive:
++            p["keep_alive"] = keep_alive
++        return p
++
++    # ---- queries ----
++    def list_models(self) -> List[str]:
++        """Names of installed models; empty list if Ollama is not reachable."""
++        try:
++            return sorted(m["name"] for m in self._get("/api/tags").get("models", []))
++        except (OllamaError, KeyError, ValueError):
++            return []
++
++    def running(self) -> List[dict]:
++        return self._get("/api/ps").get("models", [])
++
++    def gpu_status(self) -> str:
++        try:
++            return gpu_summary(self.running())
++        except OllamaError as e:
++            return f"Cannot read status: {e}"
++
++    # ---- chat ----
++    def chat(self, messages, model, *, tools=None, options=None, think=None, keep_alive=None) -> dict:
++        """Non-streaming chat. Returns the assistant message dict (may contain 'tool_calls')."""
++        payload = self._payload(messages, model, False, tools, options, think, keep_alive)
++        try:
++            r = requests.post(self.base_url + "/api/chat", json=payload, timeout=self.timeout)
++        except requests.exceptions.RequestException:
++            raise self._unreachable()
++        if r.status_code != 200:
++            raise OllamaError(self._error_text(r))
++        try:
++            data = r.json()
++        except ValueError:
++            raise OllamaError("Ollama returned an unreadable response.")
++        if data.get("error"):
++            raise OllamaError(str(data["error"]))
++        return data.get("message", {})
++
++    def chat_stream(self, messages, model, *, options=None, think=None,
++                    keep_alive=None) -> Generator[Tuple[str, str], None, None]:
++        """Streaming chat. Yields ('thinking' | 'content', text_chunk) pairs."""
++        payload = self._payload(messages, model, True, None, options, think, keep_alive)
++        try:
++            r = requests.post(self.base_url + "/api/chat", json=payload, stream=True, timeout=self.timeout)
++        except requests.exceptions.RequestException:
++            raise self._unreachable()
++        with r:  # always release the connection, even if the consumer stops early
++            if r.status_code != 200:
++                raise OllamaError(self._error_text(r))
++            for line in r.iter_lines():
++                if not line:
++                    continue
++                try:
++                    data = json.loads(line)
++                except ValueError:
++                    continue
++                if data.get("error"):
++                    raise OllamaError(str(data["error"]))
++                msg = data.get("message", {})
++                if msg.get("thinking"):
++                    yield "thinking", msg["thinking"]
++                if msg.get("content"):
++                    yield "content", msg["content"]
++                if data.get("done"):
++                    break
+diff --git a/blazar/textutil.py b/blazar/textutil.py
+new file mode 100644
+index 0000000..69f95c8
+--- /dev/null
++++ b/blazar/textutil.py
+@@ -0,0 +1,43 @@
++"""Text helpers for chat display. Standard library only."""
++import re
++
++
++def compose(thinking: str, content: str) -> str:
++    """Combine a separate 'thinking' stream and the answer into one string with <think> tags."""
++    if not thinking:
++        return content
++    return "<think>" + thinking + ("</think>" + content if content else "")
++
++
++def clean_output(text: str) -> str:
++    """Collapse <think> blocks into a collapsible <details> section."""
++    def repl(m):
++        inner = m.group(1).strip()
++        return f"<details><summary>Thinking</summary>\n\n{inner}\n\n</details>\n\n" if inner else ""
++    text = re.sub(r"<think>(.*?)</think>", repl, text, flags=re.S)
++    if "<think>" in text:  # still streaming the thought
++        before, _, inner = text.partition("<think>")
++        text = before + "<details><summary>Thinking...</summary>\n\n" + inner + "\n\n</details>"
++    return text.strip()
++
++
++def strip_details(text: str) -> str:
++    """Remove <details> sections (thinking, tool traces) so they are not sent back to the model."""
++    return re.sub(r"<details>.*?</details>", "", str(text), flags=re.S).strip()
++
++
++def content_text(content) -> str:
++    """Plain text of a chat message's content.
++
++    Newer Gradio versions hand history back as a list of blocks like [{"type": "text", "text": "..."}];
++    older ones use a plain string. Non-text blocks (files, images) are ignored.
++    """
++    if content is None:
++        return ""
++    if isinstance(content, str):
++        return content
++    if isinstance(content, dict):
++        return str(content.get("text", "")) if content.get("type", "text") == "text" else ""
++    if isinstance(content, (list, tuple)):
++        return "\n".join(t for t in (content_text(c) for c in content) if t)
++    return str(content)
+diff --git a/requirements.txt b/requirements.txt
+index 991151a..54f0b43 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -1,2 +1,2 @@
+-gradio>=4.44
++gradio>=5,<7
+ requests>=2.28
+diff --git a/tests/fake_ollama.py b/tests/fake_ollama.py
+new file mode 100644
+index 0000000..34671f6
+--- /dev/null
++++ b/tests/fake_ollama.py
+@@ -0,0 +1,68 @@
++"""A tiny fake Ollama server for tests. Runs on localhost on a random port."""
++import json
++import threading
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++
++
++class FakeOllama:
++    """replies: list of assistant message dicts returned in order by /api/chat.
++    A reply may be {"__error": "text", "__status": 404} to simulate an HTTP error."""
++
++    def __init__(self, replies=None, models=("qwen3:8b",), ps=None):
++        self.replies = list(replies or [])
++        self.models = list(models)
++        self.ps = list(ps or [])
++        self.requests = []  # parsed JSON bodies sent to /api/chat
++        outer = self
++
++        class H(BaseHTTPRequestHandler):
++            def log_message(self, *a):
++                pass
++
++            def _send(self, code, obj):
++                body = json.dumps(obj).encode()
++                self.send_response(code)
++                self.send_header("Content-Type", "application/json")
++                self.send_header("Content-Length", str(len(body)))
++                self.end_headers()
++                self.wfile.write(body)
++
++            def do_GET(self):
++                if self.path == "/api/tags":
++                    self._send(200, {"models": [{"name": m} for m in outer.models]})
++                elif self.path == "/api/ps":
++                    self._send(200, {"models": outer.ps})
++                else:
++                    self._send(404, {"error": "not found"})
++
++            def do_POST(self):
++                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
++                if self.path != "/api/chat":
++                    return self._send(404, {"error": "not found"})
++                outer.requests.append(body)
++                reply = outer.replies.pop(0) if outer.replies else {"content": "ok"}
++                if "__error" in reply:
++                    return self._send(reply.get("__status", 500), {"error": reply["__error"]})
++                if not body.get("stream", True):
++                    return self._send(200, {"message": {"role": "assistant", **reply}, "done": True})
++                self.send_response(200)
++                self.send_header("Content-Type", "application/x-ndjson")
++                self.end_headers()
++                for key in ("thinking", "content"):
++                    text = reply.get(key, "")
++                    step = max(len(text) // 3, 1)
++                    for i in range(0, len(text), step):
++                        chunk = {"message": {"role": "assistant", key: text[i:i + step]}, "done": False}
++                        self.wfile.write((json.dumps(chunk) + "\n").encode())
++                self.wfile.write((json.dumps({"message": {"role": "assistant", "content": ""}, "done": True}) + "\n").encode())
++
++        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
++        self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
++
++    def __enter__(self):
++        threading.Thread(target=self.server.serve_forever, daemon=True).start()
++        return self
++
++    def __exit__(self, *a):
++        self.server.shutdown()
++        self.server.server_close()
+diff --git a/tests/test_app_smoke.py b/tests/test_app_smoke.py
+new file mode 100644
+index 0000000..cbe21b7
+--- /dev/null
++++ b/tests/test_app_smoke.py
+@@ -0,0 +1,86 @@
++"""Launch the real Gradio app against a fake Ollama and chat with it. Skipped if gradio is missing."""
++import os
++import socket
++import subprocess
++import sys
++import time
++import unittest
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parent.parent
++sys.path.insert(0, str(ROOT))
++from tests.fake_ollama import FakeOllama  # noqa: E402
++
++try:
++    import gradio_client  # noqa: F401
++    HAVE_GRADIO = True
++except ImportError:
++    HAVE_GRADIO = False
++
++
++def text_of(content):
++    from blazar.textutil import content_text
++    return content_text(content)
++
++
++def free_port():
++    s = socket.socket()
++    s.bind(("127.0.0.1", 0))
++    port = s.getsockname()[1]
++    s.close()
++    return port
++
++
++@unittest.skipUnless(HAVE_GRADIO, "gradio is not installed")
++class AppSmoke(unittest.TestCase):
++    def launch(self, fake):
++        port = free_port()
++        env = dict(os.environ, OLLAMA_HOST=fake.url, BLAZAR_PORT=str(port), BLAZAR_MODEL="qwen3:8b")
++        proc = subprocess.Popen([sys.executable, str(ROOT / "ui" / "app.py")], env=env,
++                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
++        self.addCleanup(lambda: (proc.kill(), proc.wait(), proc.stdout.close()))
++        from gradio_client import Client
++        for _ in range(60):
++            if proc.poll() is not None:
++                self.fail("app exited early:\n" + proc.stdout.read())
++            try:
++                return Client(f"http://127.0.0.1:{port}", verbose=False)
++            except Exception:
++                time.sleep(0.5)
++        self.fail("app did not start")
++
++    def test_chat_round_trip_with_thinking_and_options(self):
++        with FakeOllama(replies=[{"thinking": "plan it", "content": "Hello there"}], models=["qwen3:8b"]) as fake:
++            client = self.launch(fake)
++            result = client.predict("hi", [], "Coding", "qwen3:8b", 4096, True, api_name="/chat_send")
++            history = result[1]
++            self.assertEqual(text_of(history[0]["content"]), "hi")
++            self.assertIn("Hello there", text_of(history[1]["content"]))
++            self.assertIn("Thinking", text_of(history[1]["content"]))
++            body = fake.requests[0]
++            self.assertEqual(body["options"]["num_ctx"], 4096)
++            self.assertEqual(body["keep_alive"], "30m")
++            self.assertEqual(body["messages"][0]["role"], "system")
++
++    def test_thinking_off_and_error_hint(self):
++        with FakeOllama(replies=[{"content": "quick"}, {"__error": "model 'nope' not found", "__status": 404}]) as fake:
++            client = self.launch(fake)
++            client.predict("hi", [], "Coding", "qwen3:8b", 8192, False, api_name="/chat_send")
++            self.assertIs(fake.requests[0]["think"], False)
++            result = client.predict("hi", [], "Coding", "nope", 8192, True, api_name="/chat_send")
++            self.assertIn("Ollama problem", text_of(result[1][1]["content"]))
++            self.assertIn("ollama pull nope", text_of(result[1][1]["content"]))
++
++    def test_second_turn_sends_clean_text_history(self):
++        # Regression: newer Gradio passes history content as [{"type": "text", ...}] blocks, which used
++        # to reach the model as the string "[{'text': ...}]".
++        with FakeOllama(replies=[{"content": "first answer"}, {"content": "second"}]) as fake:
++            client = self.launch(fake)
++            r1 = client.predict("hello", [], "Coding", "qwen3:8b", 8192, True, api_name="/chat_send")
++            client.predict("again", r1[1], "Coding", "qwen3:8b", 8192, True, api_name="/chat_send")
++            sent = [(m["role"], m["content"]) for m in fake.requests[1]["messages"][1:]]
++        self.assertEqual(sent, [("user", "hello"), ("assistant", "first answer"), ("user", "again")])
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_client.py b/tests/test_client.py
+new file mode 100644
+index 0000000..6c4ac52
+--- /dev/null
++++ b/tests/test_client.py
+@@ -0,0 +1,136 @@
++import sys
++import unittest
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
++from blazar.context import trim_messages  # noqa: E402
++from blazar.ollama import Client, OllamaError, gpu_summary, with_no_think  # noqa: E402
++from blazar.textutil import clean_output, compose, content_text, strip_details  # noqa: E402
++from tests.fake_ollama import FakeOllama  # noqa: E402
++
++MSGS = [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}]
++
++
++class ClientTests(unittest.TestCase):
++    def test_list_models_and_status(self):
++        ps = [{"name": "qwen3:8b", "size": 6 * 2 ** 30, "size_vram": 6 * 2 ** 30}]
++        with FakeOllama(models=["b:1", "a:2"], ps=ps) as f:
++            c = Client(f.url)
++            self.assertEqual(c.list_models(), ["a:2", "b:1"])
++            self.assertIn("100% GPU", c.gpu_status())
++
++    def test_unreachable(self):
++        c = Client("http://127.0.0.1:9")
++        self.assertEqual(c.list_models(), [])
++        self.assertIn("Cannot read status", c.gpu_status())
++        with self.assertRaises(OllamaError):
++            c.chat(MSGS, "m")
++        with self.assertRaises(OllamaError):
++            list(c.chat_stream(MSGS, "m"))
++
++    def test_stream_separates_thinking_and_content(self):
++        with FakeOllama(replies=[{"thinking": "let me think", "content": "the answer"}]) as f:
++            chunks = list(Client(f.url).chat_stream(MSGS, "m"))
++        self.assertEqual("".join(t for k, t in chunks if k == "thinking"), "let me think")
++        self.assertEqual("".join(t for k, t in chunks if k == "content"), "the answer")
++
++    def test_http_error_is_reported(self):
++        with FakeOllama(replies=[{"__error": "model 'x' not found", "__status": 404}]) as f:
++            with self.assertRaises(OllamaError) as cm:
++                list(Client(f.url).chat_stream(MSGS, "x"))
++        self.assertIn("not found", str(cm.exception))
++        self.assertIn("404", str(cm.exception))
++
++    def test_options_keep_alive_and_think_are_sent(self):
++        with FakeOllama() as f:
++            list(Client(f.url).chat_stream(MSGS, "m", options={"num_ctx": 4096}, think=False, keep_alive="30m"))
++            body = f.requests[0]
++        self.assertEqual(body["options"], {"num_ctx": 4096})
++        self.assertEqual(body["keep_alive"], "30m")
++        self.assertIs(body["think"], False)
++        self.assertTrue(body["messages"][-1]["content"].endswith("/no_think"))
++
++    def test_think_omitted_by_default(self):
++        with FakeOllama() as f:
++            list(Client(f.url).chat_stream(MSGS, "m"))
++            body = f.requests[0]
++        self.assertNotIn("think", body)
++        self.assertEqual(body["messages"][-1]["content"], "hi")
++
++    def test_non_streaming_chat_returns_message(self):
++        call = {"function": {"name": "read_file", "arguments": {"path": "a.txt"}}}
++        with FakeOllama(replies=[{"content": "", "tool_calls": [call]}]) as f:
++            msg = Client(f.url).chat(MSGS, "m", tools=[{"type": "function"}])
++            self.assertEqual(f.requests[0]["tools"], [{"type": "function"}])
++        self.assertEqual(msg["tool_calls"][0]["function"]["name"], "read_file")
++
++    def test_with_no_think_does_not_mutate_input(self):
++        out = with_no_think(MSGS)
++        self.assertEqual(MSGS[-1]["content"], "hi")
++        self.assertTrue(out[-1]["content"].endswith("/no_think"))
++
++
++class GpuSummary(unittest.TestCase):
++    def test_cases(self):
++        gb = 2 ** 30
++        self.assertIn("No model loaded", gpu_summary([]))
++        self.assertIn("CPU only", gpu_summary([{"name": "m", "size": gb, "size_vram": 0}]))
++        mixed = gpu_summary([{"name": "m", "size": 10 * gb, "size_vram": 6 * gb}])
++        self.assertIn("60% GPU / 40% CPU", mixed)
++        self.assertIn("smaller model", mixed)
++        self.assertNotIn("smaller model", gpu_summary([{"name": "m", "size": gb, "size_vram": gb}]))
++
++
++class TextUtil(unittest.TestCase):
++    def test_clean_output(self):
++        self.assertIn("<summary>Thinking</summary>", clean_output("<think>hmm</think>answer"))
++        self.assertTrue(clean_output("<think>hmm</think>answer").endswith("answer"))
++        self.assertIn("Thinking...", clean_output("<think>still going"))
++        self.assertEqual(clean_output("<think>  </think>hi"), "hi")
++
++    def test_compose(self):
++        self.assertEqual(compose("", "hi"), "hi")
++        self.assertEqual(compose("t", ""), "<think>t")
++        self.assertEqual(compose("t", "a"), "<think>t</think>a")
++
++    def test_content_text_handles_gradio_block_format(self):
++        self.assertEqual(content_text("plain"), "plain")
++        self.assertEqual(content_text([{"type": "text", "text": "hello"}]), "hello")
++        self.assertEqual(content_text([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]), "a\nb")
++        self.assertEqual(content_text([{"type": "file", "path": "x.png"}]), "")
++        self.assertEqual(content_text(None), "")
++
++    def test_strip_details(self):
++        self.assertEqual(strip_details("a<details>x\ny</details>b"), "ab")
++
++
++class Trim(unittest.TestCase):
++    def convo(self, n, size=300):
++        m = [{"role": "system", "content": "sys"}]
++        for i in range(n):
++            m += [{"role": "user", "content": "u%d " % i + "x" * size}, {"role": "assistant", "content": "a%d " % i + "x" * size}]
++        m.append({"role": "user", "content": "latest"})
++        return m
++
++    def test_no_trim_when_it_fits(self):
++        m = self.convo(2)
++        out, dropped = trim_messages(m, 8192)
++        self.assertEqual((out, dropped), (m, 0))
++
++    def test_drops_oldest_keeps_system_and_latest(self):
++        out, dropped = trim_messages(self.convo(20), 4096)
++        self.assertGreater(dropped, 0)
++        self.assertEqual(out[0]["role"], "system")
++        self.assertEqual(out[-1]["content"], "latest")
++        self.assertEqual(out[1]["role"], "user")  # never starts with an orphaned assistant message
++        self.assertTrue(any(m["content"].startswith("u19") for m in out))  # newest exchange survives
++        self.assertFalse(any(m["content"].startswith("u0 ") for m in out))  # oldest is gone
++
++    def test_tiny_context_still_keeps_latest(self):
++        out, _ = trim_messages(self.convo(3), 512)
++        self.assertEqual([m["role"] for m in out], ["system", "user"])
++        self.assertEqual(out[-1]["content"], "latest")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/ui/app.py b/ui/app.py
+index ad2c0d7..3bc114e 100644
+--- a/ui/app.py
++++ b/ui/app.py
+@@ -1,20 +1,27 @@
+ """Blazar AI - local Gradio workspace talking to Ollama."""
+ import inspect
+-import json
+ import os
+ import re
++import sys
+ from pathlib import Path
+ 
+ import gradio as gr
+-import requests
+ 
+ ROOT = Path(__file__).resolve().parent.parent
++sys.path.insert(0, str(ROOT))
++
++from blazar.config import ollama_url  # noqa: E402
++from blazar.context import trim_messages  # noqa: E402
++from blazar.ollama import Client, OllamaError  # noqa: E402
++from blazar.textutil import clean_output, compose, content_text, strip_details  # noqa: E402
++
+ WORKSPACE = ROOT / "workspace"
+ PROMPTS = ROOT / "prompts"
+ MODEL_FILE = ROOT / ".blazar_model"
+-OLLAMA_URL = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
+-if not OLLAMA_URL.startswith("http"):
+-    OLLAMA_URL = "http://" + OLLAMA_URL
++OLLAMA_URL = ollama_url()
++CLIENT = Client(OLLAMA_URL)
++NUM_CTX = int(os.environ.get("BLAZAR_NUM_CTX", "8192"))  # larger = more memory use
++KEEP_ALIVE = os.environ.get("BLAZAR_KEEP_ALIVE", "30m")  # how long the model stays loaded when idle
+ 
+ 
+ def default_model():
+@@ -61,68 +68,52 @@ FIX_HINT = (
+ )
+ 
+ 
+-def clean_output(text):
+-    """Collapse <think> blocks into a <details> section."""
+-    def repl(m):
+-        inner = m.group(1).strip()
+-        return f"<details><summary>Thinking</summary>\n\n{inner}\n\n</details>\n\n" if inner else ""
+-    text = re.sub(r"<think>(.*?)</think>", repl, text, flags=re.S)
+-    if "<think>" in text:  # still streaming the thought
+-        before, _, inner = text.partition("<think>")
+-        text = before + "<details><summary>Thinking...</summary>\n\n" + inner + "\n\n</details>"
+-    return text.strip()
++def fix_hint(err, model):
++    return FIX_HINT.format(err=err, model=model)
+ 
+ 
+-def ollama_stream(messages, model=None):
+-    model = model or MODEL
+-    try:
+-        r = requests.post(f"{OLLAMA_URL}/api/chat",
+-                          json={"model": model, "messages": messages, "stream": True},
+-                          stream=True, timeout=(5, 600))
+-    except requests.exceptions.RequestException:
+-        yield FIX_HINT.format(err=f"could not reach Ollama at {OLLAMA_URL}.", model=model)
+-        return
+-    if r.status_code != 200:
+-        try:
+-            err = r.json().get("error", r.text)
+-        except Exception:
+-            err = r.text
+-        yield FIX_HINT.format(err=f"{err} (HTTP {r.status_code})", model=model)
+-        return
+-    out = ""
+-    for line in r.iter_lines():
+-        if not line:
+-            continue
+-        try:
+-            data = json.loads(line)
+-        except ValueError:
+-            continue
+-        if data.get("error"):
+-            yield FIX_HINT.format(err=data["error"], model=model)
+-            return
+-        out += data.get("message", {}).get("content", "")
+-        yield clean_output(out)
+-        if data.get("done"):
+-            break
+-
+-
+-def chat_send(message, history, agent):
++def chat_send(message, history, agent, model, num_ctx, think):
+     history = list(history or [])
+     if not message or not message.strip():
+         yield "", history
+         return
++    model = (model or MODEL).strip()
++    num_ctx = int(num_ctx or NUM_CTX)
+     msgs = [{"role": "system", "content": load_prompt(agent)}]
+     for h in history:
+-        msgs.append({"role": h["role"], "content": re.sub(r"<details>.*?</details>", "", str(h["content"]), flags=re.S)})
++        msgs.append({"role": h["role"], "content": strip_details(content_text(h["content"]))})
+     msgs.append({"role": "user", "content": message})
++    msgs, dropped = trim_messages(msgs, num_ctx)
++    note = ""
++    if dropped:
++        note = ("<details><summary>Context trimmed</summary>\n\n"
++                f"{dropped} older message(s) were left out to fit the context window.\n\n</details>\n\n")
+     history.append({"role": "user", "content": message})
+     history.append({"role": "assistant", "content": "..."})
+     yield "", history
+-    for partial in ollama_stream(msgs):
+-        history[-1]["content"] = partial or "..."
++    thinking = content = ""
++    try:
++        for kind, text in CLIENT.chat_stream(msgs, model, options={"num_ctx": num_ctx},
++                                             think=None if think else False, keep_alive=KEEP_ALIVE):
++            if kind == "thinking":
++                thinking += text
++            else:
++                content += text
++            history[-1]["content"] = note + clean_output(compose(thinking, content)) or "..."
++            yield "", history
++    except OllamaError as e:
++        history[-1]["content"] = fix_hint(e, model)
+         yield "", history
+ 
+ 
++def gpu_status():
++    return CLIENT.gpu_status()
++
++
++def refresh_models():
++    return gr.update(choices=CLIENT.list_models())
++
++
+ # ---------------- Workspace ----------------
+ def list_files():
+     return sorted(str(p.relative_to(WORKSPACE)).replace("\\", "/")
+@@ -192,17 +183,34 @@ button.primary {background: linear-gradient(90deg,#6a3cff,#1fa8ff) !important; b
+ 
+ def build():
+     with gr.Blocks(title="Blazar AI") as demo:
+-        gr.Markdown(f"# Blazar AI\nLocal agents via Ollama - model: `{MODEL}`")
++        gr.Markdown("# Blazar AI\nLocal agents via Ollama")
+         with gr.Tab("Chat"):
+             agent = gr.Radio(list(AGENTS), value="Coding", label="Agent")
++            with gr.Accordion("Model and performance", open=False):
++                with gr.Row():
++                    model = gr.Dropdown(CLIENT.list_models(), value=MODEL, label="Model", allow_custom_value=True, scale=4)
++                    mrefresh = gr.Button("Refresh models", scale=1)
++                num_ctx = gr.Slider(2048, 32768, value=NUM_CTX, step=1024, label="Context size (tokens)",
++                                    info="Larger remembers more but uses more GPU memory.")
++                think = gr.Checkbox(value=True, label="Thinking (slower, often better answers)")
++            with gr.Row():
++                gpu_md = gr.Markdown(value=gpu_status, label="Where the model runs")
++                gpu_btn = gr.Button("Check GPU use", scale=0, min_width=140)
+             kw = {"type": "messages"} if "type" in inspect.signature(gr.Chatbot.__init__).parameters else {}
+             bot = gr.Chatbot(height=480, **kw)
+             with gr.Row():
+                 msg = gr.Textbox(placeholder="Type and press Enter to send", show_label=False, scale=8)
+                 send = gr.Button("Send", variant="primary", scale=1)
++                stop = gr.Button("Stop", scale=1)
+             clear = gr.Button("Clear chat")
+-            msg.submit(chat_send, [msg, bot, agent], [msg, bot])
+-            send.click(chat_send, [msg, bot, agent], [msg, bot])
++            ins, outs = [msg, bot, agent, model, num_ctx, think], [msg, bot]
++            ev1 = msg.submit(chat_send, ins, outs)
++            ev2 = send.click(chat_send, ins, outs)
++            ev1.then(gpu_status, None, gpu_md)
++            ev2.then(gpu_status, None, gpu_md)
++            stop.click(None, None, None, cancels=[ev1, ev2])
++            gpu_btn.click(gpu_status, None, gpu_md)
++            mrefresh.click(refresh_models, None, model)
+             clear.click(lambda: [], None, bot)
+         with gr.Tab("Edit Prompt"):
+             pa = gr.Dropdown(list(AGENTS), value="Coding", label="Agent")
+-- 
+2.43.0
+

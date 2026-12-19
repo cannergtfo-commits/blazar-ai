@@ -1,0 +1,927 @@
+From 941b4009b695251c4852f2ccac60fb85fdfd08ff Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 05:44:24 +0000
+Subject: [PATCH 3/3] Agent mode: file and command tools for the coding agent,
+ with an agent loop
+
+- blazar/tools.py: list_files, read_file, write_file, edit_file, search_files, run_command
+  - confined to workspace/ (rejects ../, absolute paths and symlinks that leave it)
+  - old file versions are backed up to workspace/.backups/ before overwrite or edit
+  - run_command is off by default; has a timeout (kills the whole process group) and an
+    output cap that keeps the tail. Not a sandbox, and documented as such
+  - errors come back as text so the model can recover
+- blazar/agent.py: tool-calling loop (max 12 steps) with a guard against repeating an identical
+  call, which resets after a successful file change so re-running tests is allowed
+- Context safety: tool output is capped relative to num_ctx, old bulky tool results are replaced
+  by stubs, and the agent stops with a clear message if the task cannot fit, instead of letting
+  Ollama silently cut the start of the prompt
+- UI: Agent mode and Allow running commands checkboxes, collapsible 'Tool calls' trace,
+  workspace file list refreshes after a reply, .backups hidden from the list
+- Tests: 26 new (tools, path escapes, timeouts, agent loop against a scripted fake Ollama,
+  and end-to-end through the real app)
+- README: Agent mode section including safety notes and current limits
+---
+ README.md               |  23 +++-
+ blazar/agent.py         |  85 +++++++++++++++
+ blazar/context.py       |  33 ++++++
+ blazar/tools.py         | 236 ++++++++++++++++++++++++++++++++++++++++
+ tests/test_agent.py     | 138 +++++++++++++++++++++++
+ tests/test_app_smoke.py |  31 +++++-
+ tests/test_tools.py     | 140 ++++++++++++++++++++++++
+ ui/app.py               |  53 ++++++++-
+ 8 files changed, 727 insertions(+), 12 deletions(-)
+ create mode 100644 blazar/agent.py
+ create mode 100644 blazar/tools.py
+ create mode 100644 tests/test_agent.py
+ create mode 100644 tests/test_tools.py
+
+diff --git a/README.md b/README.md
+index 3753198..a00cf81 100644
+--- a/README.md
++++ b/README.md
+@@ -2,7 +2,7 @@
+ 
+ Local dual-agent workspace powered by Qwen3 via [Ollama](https://ollama.com), with a Gradio UI and a dark cosmic theme. Built for machines with a GPU, and it also runs on smaller CPU-only PCs with a smaller model.
+ 
+-- **Coding Agent** - build apps, games, projects
++- **Coding Agent** - build apps, games, projects, and (in agent mode) read, create and edit the files in `workspace/` itself
+ - **Trading Agent (Edu)** - educational paper trading only, never real funds
+ - **Idea -> Prompt** - turns plain ideas into structured agent prompts
+ - **Edit Prompt tab** - view and edit each agent's system prompt (saved in `prompts/`)
+@@ -71,6 +71,25 @@ setup_windows.bat
+ 
+ Setup installs the Python packages into a local `.venv` folder so it does not touch your system Python. Use `--no-venv` to install into the current Python instead.
+ 
++## Agent mode
++
++With **Agent mode** on (the default) the Coding agent can use tools instead of only suggesting code. It works inside `workspace/` and can:
++
++- list, read and search files
++- create files and edit them (`write_file`, `edit_file`)
++- run commands such as your script or its tests, but only if you tick **Allow running commands**
++
++It repeats this loop (look at files, change something, run it, read the error, fix it) until it has an answer, up to 12 steps. Click **Tool calls** under a reply to see exactly what it did. The file list in the Workspace tab refreshes by itself.
++
++Safety notes:
++
++- File access is limited to the `workspace/` folder. Paths that try to leave it (`../`, absolute paths, symlinks) are refused.
++- Before a file is overwritten or edited, the old version is copied to `workspace/.backups/<date-time>/`.
++- **Running commands is off by default.** When it is on, commands run on your computer with your user's permissions. There is a 60 second time limit and an output size limit, but it is **not a sandbox**. Only turn it on for tasks and models you trust, and keep anything important out of reach.
++- Small models make mistakes with tools more often than large ones. Check what they changed. The backups are there for that.
++
++Limits for now: in agent mode the final answer appears all at once instead of streaming, the model does not remember the contents of tool results between messages (it can read the files again), and it only applies to the Coding agent.
++
+ ## Checking that the GPU is being used
+ 
+ The Chat tab shows where the model is running, and updates after every reply (or click **Check GPU use**). `100% GPU` is what you want. Anything with a CPU share means part of the model did not fit in VRAM, so try a smaller model or a smaller context size.
+@@ -106,6 +125,6 @@ The **Stop** button cancels a reply in progress.
+ 
+ ## Development
+ 
+-Run the tests with `python -m unittest discover -s tests`.
++Run the tests with `python -m unittest discover -s tests`. They use a fake Ollama server, so they need no model or GPU. The smoke tests start the real web app and are skipped if Gradio is not installed (setup installs it into `.venv`).
+ 
+ Educational use only for the trading agent. Never risk real funds.
+diff --git a/blazar/agent.py b/blazar/agent.py
+new file mode 100644
+index 0000000..0f1fa85
+--- /dev/null
++++ b/blazar/agent.py
+@@ -0,0 +1,85 @@
++"""The agent loop: let the model call tools, feed results back, repeat until it answers."""
++import json
++import re
++from collections import Counter
++from typing import Generator, List, NamedTuple, Optional
++
++from .context import shrink_tool_outputs
++from .ollama import Client, OllamaError
++from .textutil import compose
++from .tools import Toolbox
++
++AGENT_PROMPT_SUFFIX = """
++
++You can work directly in the user's workspace folder with tools: list_files, read_file, write_file, edit_file, search_files and run_command.
++- All paths are relative to the workspace folder.
++- Look before you change things: list or read files first. Prefer edit_file for small changes and write_file for new files.
++- When you are allowed to run commands, run the code or its tests after changing it, read any errors, and fix them.
++- If a tool returns an error, read it, adjust, and try again instead of repeating the same call.
++- When the task is done, reply with a short summary of what you did and what the user should do next. Do not paste whole files into the reply that you already wrote with a tool."""
++
++WRITE_TOOLS = {"write_file", "edit_file"}
++
++
++class Event(NamedTuple):
++    kind: str  # "step" | "final" | "error" | "ollama_error"
++    text: str = ""  # final answer / error message / tool result
++    name: str = ""  # tool name for "step"
++    args: Optional[dict] = None  # tool arguments for "step"
++
++
++def _parse_args(raw):
++    if isinstance(raw, str):
++        try:
++            raw = json.loads(raw)
++        except ValueError:
++            return {}
++    return raw if isinstance(raw, dict) else {}
++
++
++def run_agent(client: Client, model: str, messages: List[dict], toolbox: Toolbox, *, num_ctx: int,
++              think=None, keep_alive=None, max_steps: int = 12) -> Generator[Event, None, None]:
++    """Run the loop. `messages` already holds the system prompt, history and the new user message.
++
++    Yields an Event("step") after every tool call and finally Event("final"), Event("error") or
++    Event("ollama_error") (Ollama unreachable or rejected the request).
++    """
++    messages = list(messages)
++    seen = Counter()
++    for _ in range(max_steps):
++        over = shrink_tool_outputs(messages, num_ctx)
++        if over > 0:
++            yield Event("error", f"This task no longer fits in the context window (about {over} tokens too much). "
++                                 "Increase the context size in 'Model and performance' or start a new chat.")
++            return
++        try:
++            msg = client.chat(messages, model, tools=toolbox.schemas(), options={"num_ctx": num_ctx},
++                              think=think, keep_alive=keep_alive)
++        except OllamaError as e:
++            yield Event("ollama_error", str(e))
++            return
++        content = msg.get("content") or ""
++        calls = msg.get("tool_calls") or []
++        stored = {"role": "assistant", "content": re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()}
++        if calls:
++            stored["tool_calls"] = calls
++        messages.append(stored)
++        if not calls:
++            yield Event("final", compose(msg.get("thinking") or "", content))
++            return
++        for call in calls:
++            fn = call.get("function", {})
++            name, args = str(fn.get("name", "")), _parse_args(fn.get("arguments"))
++            key = (name, json.dumps(args, sort_keys=True, default=str))
++            seen[key] += 1
++            if seen[key] > 3:
++                result = ("Error: you have already made this exact call several times with no change in between. "
++                          "Do something different, or give your final answer.")
++            else:
++                result = toolbox.call(name, args)
++            if name in WRITE_TOOLS and not result.startswith("Error"):
++                seen.clear()  # the files changed, so repeating a command (e.g. running tests) is legitimate
++            yield Event("step", result, name, args)
++            messages.append({"role": "tool", "tool_name": name, "content": result})
++    yield Event("final", f"I stopped after {max_steps} steps without finishing. "
++                         "Send 'continue' and I will pick up where I left off.")
+diff --git a/blazar/context.py b/blazar/context.py
+index 120610f..fdb72fb 100644
+--- a/blazar/context.py
++++ b/blazar/context.py
+@@ -37,3 +37,36 @@ def trim_messages(messages: List[dict], num_ctx: int, reserve: int = 2048) -> Tu
+     while len(kept) > 1 and kept[0].get("role") != "user":
+         kept.pop(0)
+     return system + kept, len(rest) - len(kept)
++
++
++STUB = "[earlier tool output omitted to save context; call the tool again if you need it]"
++
++
++def shrink_tool_outputs(messages: List[dict], num_ctx: int, reserve: int = 2048) -> int:
++    """Make an agent conversation fit by replacing OLD bulky tool results and tool-call text with stubs.
++
++    Works in place, oldest first, and never touches the two newest messages. Returns how many tokens the
++    prompt is still over budget afterwards (0 or less means it fits).
++    """
++    budget = num_ctx - reserve
++
++    def total():
++        return sum(message_tokens(m) for m in messages)
++
++    for i in range(max(len(messages) - 2, 0)):
++        if total() <= budget:
++            break
++        m = messages[i]
++        if m.get("role") == "tool" and m.get("content") != STUB and len(str(m.get("content", ""))) > 200:
++            messages[i] = {**m, "content": STUB}
++        elif m.get("role") == "assistant" and m.get("tool_calls"):
++            calls = []
++            for c in m["tool_calls"]:
++                fn = dict(c.get("function", {}))
++                args = fn.get("arguments")
++                if isinstance(args, dict):
++                    fn["arguments"] = {k: (f"<{len(v)} chars omitted>" if isinstance(v, str) and len(v) > 200 else v)
++                                       for k, v in args.items()}
++                calls.append({**c, "function": fn})
++            messages[i] = {**m, "tool_calls": calls}
++    return total() - budget
+diff --git a/blazar/tools.py b/blazar/tools.py
+new file mode 100644
+index 0000000..ed61617
+--- /dev/null
++++ b/blazar/tools.py
+@@ -0,0 +1,236 @@
++"""Tools the coding agent can call. Everything is confined to the workspace folder.
++
++Every tool returns a string. Problems are returned as 'Error: ...' text rather than raised, so the
++model can read the message and recover.
++"""
++import json
++import os
++import signal
++import subprocess
++import time
++from pathlib import Path
++from typing import Any, Dict, List
++
++SKIP_DIRS = {".backups", ".git", "__pycache__", "node_modules", ".venv", "venv"}
++MAX_READ_BYTES = 1_000_000
++SELF_CLIPPED = {"read_file", "run_command"}  # these cut their own output in a smarter way (hint / keep the tail)
++
++
++def _schema(name, description, properties, required):
++    return {"type": "function", "function": {
++        "name": name, "description": description,
++        "parameters": {"type": "object", "properties": properties, "required": required}}}
++
++
++_PATH = {"type": "string", "description": "Path relative to the workspace folder, e.g. 'myapp/main.py'"}
++
++TOOL_SCHEMAS: List[dict] = [
++    _schema("list_files", "List files and folders in a workspace folder (not recursive).",
++            {"path": {"type": "string", "description": "Folder to list. Default: the workspace root."}}, []),
++    _schema("read_file", "Read a text file. Long files are cut off; use start_line to continue.",
++            {"path": _PATH, "start_line": {"type": "integer", "description": "First line to return (1-based). Default 1."}},
++            ["path"]),
++    _schema("write_file", "Create a file, or completely replace an existing one (the old version is backed up). "
++            "For small changes to an existing file prefer edit_file.",
++            {"path": _PATH, "content": {"type": "string", "description": "The full new file content."}},
++            ["path", "content"]),
++    _schema("edit_file", "Replace one exact piece of text in a file. old_text must appear exactly once.",
++            {"path": _PATH, "old_text": {"type": "string", "description": "Exact text to find, including whitespace."},
++             "new_text": {"type": "string", "description": "Text to put in its place."}},
++            ["path", "old_text", "new_text"]),
++    _schema("search_files", "Search all text files in the workspace for a piece of text (case-insensitive).",
++            {"query": {"type": "string", "description": "Text to look for."},
++             "path": {"type": "string", "description": "Folder to search in. Default: the workspace root."}},
++            ["query"]),
++    _schema("run_command", "Run a shell command in the workspace (for example to run a script or its tests). "
++            "May be disabled by the user.",
++            {"command": {"type": "string", "description": "The command line to run."},
++             "cwd": {"type": "string", "description": "Folder to run in, relative to the workspace. Default: the workspace root."}},
++            ["command"]),
++]
++
++
++def summarize_args(args: Dict[str, Any], limit: int = 120) -> str:
++    """Short single-line view of tool arguments for display (long text values become '<N chars>')."""
++    out = {}
++    for k, v in (args or {}).items():
++        out[k] = f"<{len(v)} chars>" if isinstance(v, str) and len(v) > limit else v
++    return json.dumps(out, ensure_ascii=False)
++
++
++class Toolbox:
++    def __init__(self, workspace: Path, allow_commands: bool = False, max_chars: int = 8000,
++                 command_timeout: int = 60):
++        self.workspace = Path(workspace).resolve()
++        self.workspace.mkdir(parents=True, exist_ok=True)
++        self.allow_commands = allow_commands
++        self.max_chars = max_chars
++        self.command_timeout = command_timeout
++
++    # ---- helpers ----
++    def schemas(self) -> List[dict]:
++        return TOOL_SCHEMAS
++
++    def _path(self, rel) -> Path:
++        if not isinstance(rel, str) or not rel.strip():
++            raise ValueError("a path is required")
++        p = (self.workspace / rel).resolve()  # resolve() follows symlinks, so links pointing outside are caught
++        if p != self.workspace and self.workspace not in p.parents:
++            raise ValueError("path must stay inside the workspace folder")
++        return p
++
++    def _rel(self, p: Path) -> str:
++        return str(p.relative_to(self.workspace)).replace("\\", "/") or "."
++
++    def _clip(self, text: str) -> str:
++        if len(text) <= self.max_chars:
++            return text
++        return text[: self.max_chars] + f"\n... [output cut off at {self.max_chars} characters]"
++
++    def _backup(self, p: Path):
++        if not p.is_file():
++            return
++        dest = self.workspace / ".backups" / time.strftime("%Y%m%d-%H%M%S") / self._rel(p)
++        dest.parent.mkdir(parents=True, exist_ok=True)
++        dest.write_bytes(p.read_bytes())
++
++    def _read_text(self, p: Path) -> str:
++        if not p.is_file():
++            raise ValueError(f"{self._rel(p)} is not a file")
++        if p.stat().st_size > MAX_READ_BYTES:
++            raise ValueError(f"{self._rel(p)} is larger than {MAX_READ_BYTES // 1000} KB")
++        raw = p.read_bytes()
++        if b"\0" in raw[:8000]:
++            raise ValueError(f"{self._rel(p)} looks like a binary file")
++        return raw.decode("utf-8", errors="replace")
++
++    # ---- dispatch ----
++    def call(self, name: str, args: Any) -> str:
++        if isinstance(args, str):
++            try:
++                args = json.loads(args)
++            except ValueError:
++                return "Error: tool arguments were not valid JSON."
++        if not isinstance(args, dict):
++            return "Error: tool arguments must be an object."
++        fn = getattr(self, "_tool_" + str(name), None)
++        if name not in {s["function"]["name"] for s in TOOL_SCHEMAS} or fn is None:
++            return f"Error: unknown tool '{name}'. Available: " + ", ".join(s["function"]["name"] for s in TOOL_SCHEMAS)
++        try:
++            out = fn(**args)
++            return out if name in SELF_CLIPPED else self._clip(out)
++        except TypeError as e:
++            return f"Error: bad arguments for {name}: {e}"
++        except (ValueError, OSError) as e:
++            return f"Error: {e}"
++
++    # ---- tools ----
++    def _tool_list_files(self, path: str = ".") -> str:
++        p = self._path(path or ".")
++        if not p.is_dir():
++            raise ValueError(f"{self._rel(p)} is not a folder")
++        entries = sorted(p.iterdir(), key=lambda e: (e.is_file(), e.name.lower()))
++        lines = [(e.name + "/" if e.is_dir() else e.name) for e in entries if e.name not in SKIP_DIRS]
++        return "\n".join(lines[:200]) or "(empty folder)"
++
++    def _tool_read_file(self, path: str, start_line: int = 1) -> str:
++        text = self._read_text(self._path(path))
++        lines = text.splitlines()
++        start = max(int(start_line or 1), 1)
++        body = "\n".join(f"{i}: {ln}" for i, ln in enumerate(lines[start - 1:], start))
++        if len(body) > self.max_chars:
++            shown, total = 0, 0
++            for ln in body.split("\n"):
++                if total + len(ln) + 1 > self.max_chars:
++                    break
++                total += len(ln) + 1
++                shown += 1
++            nxt = start + shown
++            return "\n".join(body.split("\n")[:shown]) + f"\n... [cut off; continue with start_line={nxt}]"
++        return body or "(empty file)"
++
++    def _tool_write_file(self, path: str, content: str) -> str:
++        p = self._path(path)
++        if p == self.workspace or p.is_dir():
++            raise ValueError("that path is a folder")
++        existed = p.exists()
++        self._backup(p)
++        p.parent.mkdir(parents=True, exist_ok=True)
++        p.write_text(content, encoding="utf-8")
++        return f"Wrote {len(content.encode('utf-8'))} bytes to {self._rel(p)}" + (" (previous version backed up)" if existed else "")
++
++    def _tool_edit_file(self, path: str, old_text: str, new_text: str) -> str:
++        p = self._path(path)
++        text = self._read_text(p)
++        if not old_text:
++            raise ValueError("old_text must not be empty")
++        n = text.count(old_text)
++        if n == 0:
++            raise ValueError("old_text was not found. Read the file again and copy the text exactly, including whitespace.")
++        if n > 1:
++            raise ValueError(f"old_text appears {n} times. Include more surrounding text so it matches exactly once.")
++        self._backup(p)
++        p.write_text(text.replace(old_text, new_text, 1), encoding="utf-8")
++        return f"Edited {self._rel(p)}"
++
++    def _tool_search_files(self, query: str, path: str = ".") -> str:
++        if not query:
++            raise ValueError("query must not be empty")
++        root, q, hits = self._path(path or "."), query.lower(), []
++        files = [root] if root.is_file() else [
++            Path(d) / f for d, dirs, fs in os.walk(root) for f in fs
++            if not set(Path(d).relative_to(root).parts) & SKIP_DIRS or d == str(root)]
++        for f in sorted(files):
++            if any(part in SKIP_DIRS for part in f.relative_to(self.workspace).parts):
++                continue
++            try:
++                text = self._read_text(f)
++            except (ValueError, OSError):
++                continue
++            for i, line in enumerate(text.splitlines(), 1):
++                if q in line.lower():
++                    hits.append(f"{self._rel(f)}:{i}: {line.strip()[:160]}")
++                    if len(hits) >= 50:
++                        return "\n".join(hits) + "\n... [first 50 matches shown]"
++        return "\n".join(hits) or "No matches."
++
++    def _tool_run_command(self, command: str, cwd: str = ".") -> str:
++        if not self.allow_commands:
++            return ("Error: running commands is turned off. Tell the user that you would like to run: "
++                    f"{command}  They can enable 'Allow running commands' in the chat settings.")
++        d = self._path(cwd or ".")
++        if not d.is_dir():
++            raise ValueError(f"{self._rel(d)} is not a folder")
++        if not isinstance(command, str) or not command.strip():
++            raise ValueError("command must not be empty")
++        popen = {"cwd": str(d), "shell": True, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT,
++                 "stdin": subprocess.DEVNULL, "text": True, "errors": "replace"}
++        if os.name == "nt":
++            popen["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
++        else:
++            popen["start_new_session"] = True  # lets us kill the whole process group on timeout
++        proc = subprocess.Popen(command, **popen)
++        try:
++            out, _ = proc.communicate(timeout=self.command_timeout)
++        except subprocess.TimeoutExpired:
++            self._kill(proc)
++            out, _ = proc.communicate()
++            return self._clip_tail(out) + f"\nError: command timed out after {self.command_timeout} seconds and was stopped."
++        return f"exit code: {proc.returncode}\n" + self._clip_tail(out)
++
++    @staticmethod
++    def _kill(proc):
++        try:
++            if os.name == "nt":
++                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
++            else:
++                os.killpg(proc.pid, signal.SIGKILL)
++        except Exception:
++            proc.kill()
++
++    def _clip_tail(self, text: str) -> str:
++        """Command output: keep the end, where errors usually are."""
++        text = text or ""
++        if len(text) <= self.max_chars:
++            return text
++        return f"[output cut off, showing the last {self.max_chars} characters]\n" + text[-self.max_chars:]
+diff --git a/tests/test_agent.py b/tests/test_agent.py
+new file mode 100644
+index 0000000..621a6aa
+--- /dev/null
++++ b/tests/test_agent.py
+@@ -0,0 +1,138 @@
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
++from blazar.agent import run_agent  # noqa: E402
++from blazar.context import STUB, shrink_tool_outputs  # noqa: E402
++from blazar.ollama import Client  # noqa: E402
++from blazar.tools import Toolbox  # noqa: E402
++from tests.fake_ollama import FakeOllama  # noqa: E402
++
++
++def call(name, **args):
++    return {"function": {"name": name, "arguments": args}}
++
++
++def tool_reply(*calls):
++    return {"content": "", "tool_calls": list(calls)}
++
++
++class AgentLoop(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.tmp.cleanup)
++        self.ws = Path(self.tmp.name) / "ws"
++        self.msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "make hello.py"}]
++
++    def run_loop(self, fake, **kw):
++        tb = kw.pop("toolbox", None) or Toolbox(self.ws)
++        kw.setdefault("num_ctx", 8192)
++        return list(run_agent(Client(fake.url), "m", self.msgs, tb, **kw))
++
++    def test_write_then_read_then_answer(self):
++        replies = [tool_reply(call("write_file", path="hello.py", content="print('hi')\n")),
++                   tool_reply(call("read_file", path="hello.py")),
++                   {"content": "Created hello.py."}]
++        with FakeOllama(replies=replies) as fake:
++            events = self.run_loop(fake)
++            sent = fake.requests
++        self.assertEqual([e.kind for e in events], ["step", "step", "final"])
++        self.assertEqual(events[0].name, "write_file")
++        self.assertEqual(events[1].text, "1: print('hi')")
++        self.assertEqual(events[2].text, "Created hello.py.")
++        self.assertEqual((self.ws / "hello.py").read_text(), "print('hi')\n")
++        # tools were offered on every request, and results were fed back to the model
++        self.assertTrue(all(len(r["tools"]) == 6 for r in sent))
++        last = sent[2]["messages"]
++        self.assertEqual([m["role"] for m in last], ["system", "user", "assistant", "tool", "assistant", "tool"])
++        self.assertEqual(last[3]["tool_name"], "write_file")
++        self.assertIn("Wrote", last[3]["content"])
++        self.assertEqual(last[2]["tool_calls"][0]["function"]["name"], "write_file")
++
++    def test_tool_errors_are_returned_to_the_model_not_raised(self):
++        replies = [tool_reply(call("read_file", path="../../etc/passwd")), {"content": "Sorry, I could not."}]
++        with FakeOllama(replies=replies) as fake:
++            events = self.run_loop(fake)
++        self.assertTrue(events[0].text.startswith("Error"))
++        self.assertEqual(events[-1].kind, "final")
++
++    def test_multiple_tool_calls_in_one_turn(self):
++        replies = [tool_reply(call("write_file", path="a.txt", content="A"), call("write_file", path="b.txt", content="B")),
++                   {"content": "done"}]
++        with FakeOllama(replies=replies) as fake:
++            events = self.run_loop(fake)
++        self.assertEqual([e.kind for e in events], ["step", "step", "final"])
++        self.assertTrue((self.ws / "a.txt").exists() and (self.ws / "b.txt").exists())
++
++    def test_stops_after_max_steps(self):
++        replies = [tool_reply(call("list_files", path=f"d{i}")) for i in range(10)]
++        with FakeOllama(replies=replies) as fake:
++            events = self.run_loop(fake, max_steps=3)
++        self.assertEqual([e.kind for e in events], ["step", "step", "step", "final"])
++        self.assertIn("stopped after 3 steps", events[-1].text)
++
++    def test_identical_call_loop_is_broken(self):
++        replies = [tool_reply(call("list_files")) for _ in range(6)] + [{"content": "ok"}]
++        with FakeOllama(replies=replies) as fake:
++            events = self.run_loop(fake, max_steps=8)
++        steps = [e for e in events if e.kind == "step"]
++        self.assertFalse(steps[2].text.startswith("Error"))
++        self.assertTrue(steps[4].text.startswith("Error: you have already made this exact call"))
++
++    def test_repeating_a_command_is_fine_after_an_edit(self):
++        tb = Toolbox(self.ws, allow_commands=True)
++        run = call("run_command", command="echo test")
++        edit = call("write_file", path="x.py", content="1")
++        replies = [tool_reply(run), tool_reply(run), tool_reply(run), tool_reply(edit)] + \
++                  [tool_reply(run), tool_reply(run), tool_reply(run), {"content": "done"}]
++        with FakeOllama(replies=replies) as fake:
++            events = self.run_loop(fake, toolbox=tb, max_steps=12)
++        self.assertEqual(sum(1 for e in events if e.kind == "step" and e.text.startswith("Error")), 0)
++        self.assertEqual(events[-1].text, "done")
++
++    def test_ollama_error_becomes_error_event(self):
++        with FakeOllama(replies=[{"__error": "model not found", "__status": 404}]) as fake:
++            events = self.run_loop(fake)
++        self.assertEqual(events[-1].kind, "ollama_error")
++        self.assertIn("not found", events[-1].text)
++
++    def test_thinking_field_is_kept_on_final_answer(self):
++        with FakeOllama(replies=[{"thinking": "hmm", "content": "answer"}]) as fake:
++            events = self.run_loop(fake)
++        self.assertEqual(events[-1].text, "<think>hmm</think>answer")
++
++    def test_context_too_small_gives_clear_error_instead_of_silent_truncation(self):
++        self.msgs[0]["content"] = "x" * 20000
++        with FakeOllama() as fake:
++            events = self.run_loop(fake, num_ctx=4096)
++            self.assertEqual(fake.requests, [])  # never sent a prompt that would be silently cut
++        self.assertEqual(events[0].kind, "error")
++        self.assertIn("context", events[0].text)
++
++
++class Shrink(unittest.TestCase):
++    def test_old_tool_output_is_stubbed_newest_kept(self):
++        big = "y" * 6000
++        msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "task"},
++                {"role": "assistant", "content": "", "tool_calls": [call("write_file", path="a", content="z" * 6000)]},
++                {"role": "tool", "tool_name": "write_file", "content": big},
++                {"role": "assistant", "content": "", "tool_calls": [call("read_file", path="a")]},
++                {"role": "tool", "tool_name": "read_file", "content": big}]
++        over = shrink_tool_outputs(msgs, 5000)
++        self.assertLessEqual(over, 0)
++        self.assertEqual(msgs[3]["content"], STUB)
++        self.assertIn("omitted", msgs[2]["tool_calls"][0]["function"]["arguments"]["content"])
++        self.assertEqual(msgs[5]["content"], big)  # the newest result is untouched
++
++    def test_nothing_changes_when_it_fits(self):
++        msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "task"},
++                {"role": "tool", "content": "y" * 500}]
++        before = [dict(m) for m in msgs]
++        self.assertLessEqual(shrink_tool_outputs(msgs, 8192), 0)
++        self.assertEqual(msgs, before)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_app_smoke.py b/tests/test_app_smoke.py
+index cbe21b7..f19a4dd 100644
+--- a/tests/test_app_smoke.py
++++ b/tests/test_app_smoke.py
+@@ -52,7 +52,7 @@ class AppSmoke(unittest.TestCase):
+     def test_chat_round_trip_with_thinking_and_options(self):
+         with FakeOllama(replies=[{"thinking": "plan it", "content": "Hello there"}], models=["qwen3:8b"]) as fake:
+             client = self.launch(fake)
+-            result = client.predict("hi", [], "Coding", "qwen3:8b", 4096, True, api_name="/chat_send")
++            result = client.predict("hi", [], "Coding", "qwen3:8b", 4096, True, False, False, api_name="/chat_send")
+             history = result[1]
+             self.assertEqual(text_of(history[0]["content"]), "hi")
+             self.assertIn("Hello there", text_of(history[1]["content"]))
+@@ -65,9 +65,9 @@ class AppSmoke(unittest.TestCase):
+     def test_thinking_off_and_error_hint(self):
+         with FakeOllama(replies=[{"content": "quick"}, {"__error": "model 'nope' not found", "__status": 404}]) as fake:
+             client = self.launch(fake)
+-            client.predict("hi", [], "Coding", "qwen3:8b", 8192, False, api_name="/chat_send")
++            client.predict("hi", [], "Coding", "qwen3:8b", 8192, False, False, False, api_name="/chat_send")
+             self.assertIs(fake.requests[0]["think"], False)
+-            result = client.predict("hi", [], "Coding", "nope", 8192, True, api_name="/chat_send")
++            result = client.predict("hi", [], "Coding", "nope", 8192, True, False, False, api_name="/chat_send")
+             self.assertIn("Ollama problem", text_of(result[1][1]["content"]))
+             self.assertIn("ollama pull nope", text_of(result[1][1]["content"]))
+ 
+@@ -76,11 +76,32 @@ class AppSmoke(unittest.TestCase):
+         # to reach the model as the string "[{'text': ...}]".
+         with FakeOllama(replies=[{"content": "first answer"}, {"content": "second"}]) as fake:
+             client = self.launch(fake)
+-            r1 = client.predict("hello", [], "Coding", "qwen3:8b", 8192, True, api_name="/chat_send")
+-            client.predict("again", r1[1], "Coding", "qwen3:8b", 8192, True, api_name="/chat_send")
++            r1 = client.predict("hello", [], "Coding", "qwen3:8b", 8192, True, False, False, api_name="/chat_send")
++            client.predict("again", r1[1], "Coding", "qwen3:8b", 8192, True, False, False, api_name="/chat_send")
+             sent = [(m["role"], m["content"]) for m in fake.requests[1]["messages"][1:]]
+         self.assertEqual(sent, [("user", "hello"), ("assistant", "first answer"), ("user", "again")])
+ 
++    def test_agent_mode_writes_a_file_and_shows_the_tool_call(self):
++        ws_file = ROOT / "workspace" / "smoke_agent_test.txt"
++        self.addCleanup(lambda: ws_file.exists() and ws_file.unlink())
++        call = {"function": {"name": "write_file", "arguments": {"path": "smoke_agent_test.txt", "content": "from the agent"}}}
++        with FakeOllama(replies=[{"content": "", "tool_calls": [call]}, {"content": "All done."}]) as fake:
++            client = self.launch(fake)
++            result = client.predict("write a file", [], "Coding", "qwen3:8b", 8192, True, True, False, api_name="/chat_send")
++            reply = text_of(result[1][1]["content"])
++            self.assertTrue(all(len(r["tools"]) == 6 for r in fake.requests))
++        self.assertEqual(ws_file.read_text(), "from the agent")
++        self.assertIn("Tool calls (1)", reply)
++        self.assertIn("write_file", reply)
++        self.assertIn("All done.", reply)
++
++    def test_agent_mode_does_not_apply_to_other_agents(self):
++        with FakeOllama(replies=[{"content": "plain"}]) as fake:
++            client = self.launch(fake)
++            client.predict("hi", [], "Trading (Edu)", "qwen3:8b", 8192, True, True, False, api_name="/chat_send")
++            self.assertNotIn("tools", fake.requests[0])
++            self.assertTrue(fake.requests[0]["stream"])
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/tests/test_tools.py b/tests/test_tools.py
+new file mode 100644
+index 0000000..c980010
+--- /dev/null
++++ b/tests/test_tools.py
+@@ -0,0 +1,140 @@
++import json
++import os
++import sys
++import tempfile
++import time
++import unittest
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
++from blazar.tools import Toolbox, summarize_args  # noqa: E402
++
++
++class ToolsBase(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.tmp.cleanup)
++        self.ws = Path(self.tmp.name) / "workspace"
++        self.tb = Toolbox(self.ws)
++
++    def call(self, name, **args):
++        return self.tb.call(name, args)
++
++
++class FileTools(ToolsBase):
++    def test_write_read_roundtrip_with_line_numbers(self):
++        self.assertIn("Wrote", self.call("write_file", path="app/main.py", content="a = 1\nb = 2\n"))
++        self.assertEqual(self.call("read_file", path="app/main.py"), "1: a = 1\n2: b = 2")
++        self.assertEqual((self.ws / "app" / "main.py").read_text(), "a = 1\nb = 2\n")
++
++    def test_overwrite_makes_backup(self):
++        self.call("write_file", path="a.txt", content="old")
++        out = self.call("write_file", path="a.txt", content="new")
++        self.assertIn("backed up", out)
++        backups = list((self.ws / ".backups").rglob("a.txt"))
++        self.assertEqual(len(backups), 1)
++        self.assertEqual(backups[0].read_text(), "old")
++
++    def test_edit_requires_exactly_one_match(self):
++        self.call("write_file", path="a.txt", content="x = 1\ny = 1\n")
++        self.assertIn("not found", self.call("edit_file", path="a.txt", old_text="zzz", new_text="q"))
++        self.assertIn("2 times", self.call("edit_file", path="a.txt", old_text="= 1", new_text="= 2"))
++        self.assertEqual(self.call("edit_file", path="a.txt", old_text="x = 1", new_text="x = 5"), "Edited a.txt")
++        self.assertEqual((self.ws / "a.txt").read_text(), "x = 5\ny = 1\n")
++        self.assertTrue(list((self.ws / ".backups").rglob("a.txt")))
++
++    def test_path_escapes_are_rejected(self):
++        outside = Path(self.tmp.name) / "secret.txt"
++        outside.write_text("secret")
++        for bad in ["../secret.txt", "/etc/passwd", "a/../../secret.txt", ""]:
++            with self.subTest(path=bad):
++                self.assertTrue(self.call("read_file", path=bad).startswith("Error"))
++                self.assertTrue(self.call("write_file", path=bad, content="x").startswith("Error"))
++        self.assertEqual(outside.read_text(), "secret")
++
++    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
++    def test_symlink_escape_is_rejected(self):
++        outside = Path(self.tmp.name) / "secret.txt"
++        outside.write_text("secret")
++        (self.ws / "link.txt").symlink_to(outside)
++        self.assertTrue(self.call("read_file", path="link.txt").startswith("Error"))
++        self.assertTrue(self.call("write_file", path="link.txt", content="pwn").startswith("Error"))
++        self.assertEqual(outside.read_text(), "secret")
++
++    def test_binary_and_missing_files(self):
++        (self.ws / "b.bin").write_bytes(b"\x00\x01\x02")
++        self.assertIn("binary", self.call("read_file", path="b.bin"))
++        self.assertIn("not a file", self.call("read_file", path="nope.txt"))
++
++    def test_long_file_is_cut_with_continue_hint(self):
++        self.tb.max_chars = 200
++        self.call("write_file", path="big.txt", content="\n".join(f"line {i}" for i in range(100)))
++        out = self.call("read_file", path="big.txt")
++        self.assertIn("continue with start_line=", out)
++        nxt = int(out.rsplit("start_line=", 1)[1].rstrip("]"))
++        self.assertTrue(self.call("read_file", path="big.txt", start_line=nxt).startswith(f"{nxt}: line {nxt - 1}"))
++
++    def test_list_and_search(self):
++        self.call("write_file", path="src/a.py", content="def hello():\n    return 'Hi'\n")
++        self.call("write_file", path="notes.md", content="hello world\n")
++        self.call("write_file", path="a.txt", content="x")
++        self.call("write_file", path="a.txt", content="y")  # creates a backup that must stay hidden
++        listing = self.call("list_files")
++        self.assertEqual(listing.splitlines()[0], "src/")
++        self.assertNotIn(".backups", listing)
++        found = self.call("search_files", query="HELLO")
++        self.assertIn("src/a.py:1: def hello():", found)
++        self.assertIn("notes.md:1: hello world", found)
++        self.assertEqual(self.call("search_files", query="nothing-like-this"), "No matches.")
++
++    def test_unknown_tool_and_bad_arguments(self):
++        self.assertIn("unknown tool", self.call("format_disk"))
++        self.assertTrue(self.call("read_file").startswith("Error: bad arguments"))
++        self.assertTrue(self.tb.call("read_file", "not json").startswith("Error"))
++        self.assertEqual(self.tb.call("write_file", json.dumps({"path": "j.txt", "content": "ok"})), "Wrote 2 bytes to j.txt")
++
++
++@unittest.skipIf(os.name == "nt", "uses POSIX shell commands")
++class RunCommand(ToolsBase):
++    def test_disabled_by_default(self):
++        out = self.call("run_command", command="echo hi")
++        self.assertIn("turned off", out)
++
++    def test_runs_in_workspace_and_reports_exit_code(self):
++        self.tb.allow_commands = True
++        self.call("write_file", path="sub/x.txt", content="1")
++        out = self.call("run_command", command="pwd && ls && exit 3", cwd="sub")
++        self.assertIn("exit code: 3", out)
++        self.assertIn(str(self.ws / "sub"), out)
++        self.assertIn("x.txt", out)
++
++    def test_cwd_cannot_escape(self):
++        self.tb.allow_commands = True
++        self.assertTrue(self.call("run_command", command="ls", cwd="..").startswith("Error"))
++
++    def test_timeout_kills_process_group(self):
++        self.tb.allow_commands = True
++        self.tb.command_timeout = 1
++        start = time.time()
++        out = self.call("run_command", command="sleep 30 & sleep 30")
++        self.assertLess(time.time() - start, 5)
++        self.assertIn("timed out", out)
++
++    def test_output_is_clipped_keeping_the_end(self):
++        self.tb.allow_commands = True
++        self.tb.max_chars = 100
++        out = self.call("run_command", command="seq 1 500")
++        self.assertIn("500", out)
++        self.assertNotIn("\n2\n", out)
++        self.assertLess(len(out), 400)
++
++
++class Display(unittest.TestCase):
++    def test_summarize_args_hides_long_text(self):
++        s = summarize_args({"path": "a.py", "content": "x" * 500})
++        self.assertIn("<500 chars>", s)
++        self.assertIn("a.py", s)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/ui/app.py b/ui/app.py
+index 3bc114e..2194aba 100644
+--- a/ui/app.py
++++ b/ui/app.py
+@@ -10,10 +10,12 @@ import gradio as gr
+ ROOT = Path(__file__).resolve().parent.parent
+ sys.path.insert(0, str(ROOT))
+ 
++from blazar.agent import AGENT_PROMPT_SUFFIX, run_agent  # noqa: E402
+ from blazar.config import ollama_url  # noqa: E402
+ from blazar.context import trim_messages  # noqa: E402
+ from blazar.ollama import Client, OllamaError  # noqa: E402
+ from blazar.textutil import clean_output, compose, content_text, strip_details  # noqa: E402
++from blazar.tools import Toolbox, summarize_args  # noqa: E402
+ 
+ WORKSPACE = ROOT / "workspace"
+ PROMPTS = ROOT / "prompts"
+@@ -72,14 +74,30 @@ def fix_hint(err, model):
+     return FIX_HINT.format(err=err, model=model)
+ 
+ 
+-def chat_send(message, history, agent, model, num_ctx, think):
++def render_trace(steps):
++    """Collapsible list of the tool calls made so far (a <details> block, so it is not sent back to the model)."""
++    if not steps:
++        return ""
++    parts = []
++    for name, args, result in steps:
++        shown = result if len(result) <= 600 else result[:600] + "\n..."
++        shown = shown.replace("</details>", "</ details>")
++        longest = max([len(m) for m in re.findall(r"`+", shown)] or [0])
++        fence = "`" * max(3, longest + 1)
++        parts.append(f"**{name}** `{summarize_args(args)}`\n\n{fence}\n{shown}\n{fence}")
++    return (f"<details><summary>Tool calls ({len(steps)})</summary>\n\n" + "\n\n".join(parts) + "\n\n</details>\n\n")
++
++
++def chat_send(message, history, agent, model, num_ctx, think, agent_mode, allow_cmds):
+     history = list(history or [])
+     if not message or not message.strip():
+         yield "", history
+         return
+     model = (model or MODEL).strip()
+     num_ctx = int(num_ctx or NUM_CTX)
+-    msgs = [{"role": "system", "content": load_prompt(agent)}]
++    use_tools = bool(agent_mode) and agent == "Coding"
++    system = load_prompt(agent) + (AGENT_PROMPT_SUFFIX if use_tools else "")
++    msgs = [{"role": "system", "content": system}]
+     for h in history:
+         msgs.append({"role": h["role"], "content": strip_details(content_text(h["content"]))})
+     msgs.append({"role": "user", "content": message})
+@@ -91,6 +109,27 @@ def chat_send(message, history, agent, model, num_ctx, think):
+     history.append({"role": "user", "content": message})
+     history.append({"role": "assistant", "content": "..."})
+     yield "", history
++
++    if use_tools:
++        toolbox = Toolbox(WORKSPACE, allow_commands=bool(allow_cmds), max_chars=min(max(int(num_ctx * 0.75), 2000), 24000))
++        steps = []
++        history[-1]["content"] = note + "_Working..._"
++        yield "", history
++        for ev in run_agent(CLIENT, model, msgs, toolbox, num_ctx=num_ctx, think=None if think else False,
++                            keep_alive=KEEP_ALIVE):
++            if ev.kind == "step":
++                steps.append((ev.name, ev.args or {}, ev.text))
++                body = "_Working..._"
++            elif ev.kind == "final":
++                body = clean_output(ev.text) or "(The model gave no reply.)"
++            elif ev.kind == "ollama_error":
++                body = fix_hint(ev.text, model)
++            else:
++                body = f"**Problem:** {ev.text}"
++            history[-1]["content"] = note + render_trace(steps) + body
++            yield "", history
++        return
++
+     thinking = content = ""
+     try:
+         for kind, text in CLIENT.chat_stream(msgs, model, options={"num_ctx": num_ctx},
+@@ -116,8 +155,8 @@ def refresh_models():
+ 
+ # ---------------- Workspace ----------------
+ def list_files():
+-    return sorted(str(p.relative_to(WORKSPACE)).replace("\\", "/")
+-                  for p in WORKSPACE.rglob("*") if p.is_file())
++    names = (str(p.relative_to(WORKSPACE)).replace("\\", "/") for p in WORKSPACE.rglob("*") if p.is_file())
++    return sorted(n for n in names if not n.startswith(".backups/"))
+ 
+ 
+ def safe_path(name):
+@@ -193,6 +232,8 @@ def build():
+                 num_ctx = gr.Slider(2048, 32768, value=NUM_CTX, step=1024, label="Context size (tokens)",
+                                     info="Larger remembers more but uses more GPU memory.")
+                 think = gr.Checkbox(value=True, label="Thinking (slower, often better answers)")
++                agent_mode = gr.Checkbox(value=True, label="Agent mode: the Coding agent can read and edit files in workspace/")
++                allow_cmds = gr.Checkbox(value=False, label="Allow running commands (runs on your computer, not sandboxed)")
+             with gr.Row():
+                 gpu_md = gr.Markdown(value=gpu_status, label="Where the model runs")
+                 gpu_btn = gr.Button("Check GPU use", scale=0, min_width=140)
+@@ -203,7 +244,7 @@ def build():
+                 send = gr.Button("Send", variant="primary", scale=1)
+                 stop = gr.Button("Stop", scale=1)
+             clear = gr.Button("Clear chat")
+-            ins, outs = [msg, bot, agent, model, num_ctx, think], [msg, bot]
++            ins, outs = [msg, bot, agent, model, num_ctx, think, agent_mode, allow_cmds], [msg, bot]
+             ev1 = msg.submit(chat_send, ins, outs)
+             ev2 = send.click(chat_send, ins, outs)
+             ev1.then(gpu_status, None, gpu_md)
+@@ -233,6 +274,8 @@ def build():
+             files.change(open_file, files, [fname, editor, fstat])
+             obtn.click(open_file, files, [fname, editor, fstat])
+             sbtn.click(save_file, [fname, editor], [fstat, files])
++            for ev in (ev1, ev2):  # files created by the agent show up without pressing Refresh
++                ev.then(refresh, None, files)
+         with gr.Tab("Media Gen"):
+             kind = gr.Radio(["Icon", "Background"], value="Icon", label="Type")
+             mtext = gr.Textbox(value="BZ", label="Text")
+-- 
+2.43.0
+
